@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
+const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
 const multer = require('multer');
@@ -14,12 +15,69 @@ const {
   generateQrDataUrl,
 } = require('./network');
 
+const SAFE_INLINE_MIMES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/gif',
+  'image/webp',
+  'image/avif',
+  'image/bmp',
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/wav',
+  'audio/ogg',
+  'audio/mp4',
+  'audio/aac',
+  'audio/flac',
+]);
+
+const DANGEROUS_EXTS = new Set([
+  '.html',
+  '.htm',
+  '.xhtml',
+  '.svg',
+  '.svgz',
+  '.xml',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.swf',
+]);
+
+function isPrivateOrLocalOrigin(origin) {
+  if (!origin) return true;
+  if (origin === 'capacitor://localhost' || origin === 'ionic://localhost') {
+    return true;
+  }
+  try {
+    const u = new URL(origin);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const host = u.hostname;
+    if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return true;
+    if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+    if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+    if (/^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function safeCompareCode(a, b) {
+  const bufA = Buffer.from(String(a || ''), 'utf8');
+  const bufB = Buffer.from(String(b || ''), 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 function decodeFilename(rawName) {
   if (!rawName) return 'file';
   try {
-    // multer 在 multipart/form-data 下常以 latin1 解码 UTF-8 文件名
     const decoded = Buffer.from(rawName, 'latin1').toString('utf8');
-    // 简单检查是否包含替换字符，若无则使用 decoded
     if (!decoded.includes('\ufffd')) return decoded;
   } catch (_) {}
   return rawName;
@@ -28,9 +86,13 @@ function decodeFilename(rawName) {
 function classifyMime(mimeType = '', fileName = '') {
   const mime = String(mimeType).toLowerCase();
   const ext = path.extname(fileName).toLowerCase();
+  // SVG 含脚本风险，归类为普通文件强制下载，避免当作图片直接渲染
+  if (ext === '.svg' || mime === 'image/svg+xml') {
+    return 'file';
+  }
   if (
     mime.startsWith('image/') ||
-    ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.svg', '.heic', '.avif'].includes(ext)
+    ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.heic', '.avif'].includes(ext)
   ) {
     return 'image';
   }
@@ -57,9 +119,40 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
 
   // 在线设备连接映射：deviceId -> Set<WebSocket>
   const onlineSockets = new Map();
+  // 配对码防爆破记录：ip -> { failures, lockedUntil }
+  const pairAttempts = new Map();
   let actualPort = port;
 
-  app.use(cors());
+  // ---------- 基础安全头与严格局域网 CORS ----------
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+
+    const origin = req.headers.origin;
+    if (origin && !isPrivateOrLocalOrigin(origin)) {
+      return res.status(403).json({
+        error: 'FORBIDDEN_ORIGIN',
+        message: '已拦截来自外部域名的跨站请求',
+      });
+    }
+    return next();
+  });
+
+  app.use(
+    cors({
+      origin: (origin, cb) => {
+        if (isPrivateOrLocalOrigin(origin)) {
+          cb(null, true);
+        } else {
+          cb(null, false);
+        }
+      },
+      credentials: false,
+      exposedHeaders: ['X-Issued-Device-Token'],
+    })
+  );
+
   app.use(express.json({ limit: '10mb' }));
 
   // ---------- WebSocket 广播 ----------
@@ -90,16 +183,23 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
   }
 
   wss.on('connection', (ws, req) => {
+    const origin = req.headers.origin;
+    if (origin && !isPrivateOrLocalOrigin(origin)) {
+      ws.close(4003, 'Forbidden origin');
+      return;
+    }
+
     const url = new URL(req.url, `http://localhost:${actualPort}`);
     const token = url.searchParams.get('token') || '';
     const isLocal = isLocalhostRequest(req);
     const settings = db.getSettings();
 
     let device = null;
-    if (isLocal) {
-      device = db.getHostDevice();
-    } else if (token) {
+    if (token) {
       device = db.getDeviceByToken(token);
+    }
+    if (!device && isLocal) {
+      device = db.getHostDevice();
     }
 
     if (!device && settings.authMode === 'trusted') {
@@ -139,21 +239,19 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
     });
   });
 
-  // ---------- 认证中间件 ----------
+  // ---------- 认证与权限中间件 ----------
   function resolveDevice(req) {
-    if (isLocalhostRequest(req)) {
-      return db.getHostDevice();
-    }
-    const token =
-      req.headers['x-device-token'] ||
-      req.query.token ||
-      '';
+    // 若显式带了已信任设备 token，优先识别该设备（也方便区分本机测试与手机身份）
+    const token = req.headers['x-device-token'] || req.query.token || '';
     if (token) {
       const dev = db.getDeviceByToken(String(token));
       if (dev) {
         db.touchDevice(dev.id, getClientIp(req));
         return dev;
       }
+    }
+    if (isLocalhostRequest(req)) {
+      return db.getHostDevice();
     }
     return null;
   }
@@ -166,7 +264,6 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
     }
     const settings = db.getSettings();
     if (settings.authMode === 'open') {
-      // 开放模式：自动给新局域网设备签发长期信任身份
       const detected = detectDeviceFromUA(req.headers['user-agent']);
       const created = db.registerTrustedDevice({
         name: detected.defaultName,
@@ -185,17 +282,26 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
     });
   }
 
+  function requireHost(req, res, next) {
+    if (!req.device || !req.device.is_host) {
+      return res.status(403).json({
+        error: 'HOST_ONLY',
+        message: '此安全管理操作仅允许在电脑主机端执行',
+      });
+    }
+    return next();
+  }
+
   // ---------- 公开接口（配对与状态检查） ----------
   app.get('/api/auth/status', (req, res) => {
     const settings = db.getSettings();
-    const isLocal = isLocalhostRequest(req);
     const device = resolveDevice(req);
     const detected = detectDeviceFromUA(req.headers['user-agent']);
 
     if (device) {
       return res.json({
         authenticated: true,
-        isHost: isLocal || Boolean(device.is_host),
+        isHost: Boolean(device.is_host),
         authMode: settings.authMode,
         hostName: settings.hostName,
         device: {
@@ -241,25 +347,44 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
   });
 
   app.post('/api/auth/pair', (req, res) => {
+    const ip = getClientIp(req);
+    const now = Date.now();
+    const record = pairAttempts.get(ip) || { failures: 0, lockedUntil: 0 };
+
+    if (record.lockedUntil > now) {
+      const remainSec = Math.ceil((record.lockedUntil - now) / 1000);
+      return res.status(429).json({
+        error: 'TOO_MANY_ATTEMPTS',
+        message: `配对码连续输错次数过多，请 ${remainSec} 秒后再试`,
+      });
+    }
+
     const { pairCode, deviceName } = req.body || {};
     const settings = db.getSettings();
 
     if (
       settings.authMode === 'trusted' &&
-      String(pairCode || '').trim() !== String(settings.pairCode).trim()
+      !safeCompareCode(String(pairCode || '').trim(), String(settings.pairCode).trim())
     ) {
+      record.failures += 1;
+      if (record.failures >= 5) {
+        record.lockedUntil = now + 5 * 60 * 1000;
+        record.failures = 0;
+      }
+      pairAttempts.set(ip, record);
       return res.status(403).json({
         error: 'INVALID_PAIR_CODE',
         message: '配对码不正确，请查看电脑端控制台上的 6 位配对码',
       });
     }
 
+    pairAttempts.delete(ip);
     const detected = detectDeviceFromUA(req.headers['user-agent']);
     const finalName = String(deviceName || '').trim() || detected.defaultName;
     const created = db.registerTrustedDevice({
       name: finalName,
       type: detected.type,
-      ip: getClientIp(req),
+      ip,
       userAgent: req.headers['user-agent'] || '',
     });
 
@@ -285,8 +410,9 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
       ? String(req.query.ip)
       : addresses[0].address;
     const baseUrl = `http://${selectedIp}:${actualPort}`;
+    const isHost = Boolean(req.device.is_host);
     const pairUrl =
-      settings.authMode === 'trusted'
+      isHost && settings.authMode === 'trusted'
         ? `${baseUrl}/?pair=${settings.pairCode}`
         : baseUrl;
     const qrDataUrl = await generateQrDataUrl(pairUrl);
@@ -295,18 +421,37 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
       port: actualPort,
       hostName: settings.hostName,
       authMode: settings.authMode,
-      pairCode: settings.pairCode,
-      storageDir: settings.storageDir,
+      pairCode: isHost ? settings.pairCode : '',
+      storageDir: isHost ? settings.storageDir : '',
       addresses,
       selectedIp,
       baseUrl,
       pairUrl,
       qrDataUrl,
-      canOpenFolder: typeof onOpenFolder === 'function',
+      isHost,
+      canOpenFolder: isHost && typeof onOpenFolder === 'function',
     });
   });
 
-  app.patch('/api/settings', requireAuth, (req, res) => {
+  app.get('/api/stats', requireAuth, (_req, res) => {
+    const stats = db.db
+      .prepare(
+        `SELECT
+          (SELECT COUNT(*) FROM conversations) as conversation_count,
+          (SELECT COUNT(*) FROM messages) as message_count,
+          (SELECT COUNT(*) FROM messages WHERE type != 'text') as file_count,
+          (SELECT COALESCE(SUM(file_size), 0) FROM messages WHERE type != 'text') as total_bytes`
+      )
+      .get();
+    res.json({
+      conversationCount: stats.conversation_count,
+      messageCount: stats.message_count,
+      fileCount: stats.file_count,
+      totalBytes: stats.total_bytes,
+    });
+  });
+
+  app.patch('/api/settings', requireAuth, requireHost, (req, res) => {
     const updated = db.updateSettings(req.body || {});
     broadcast('settings:updated', { settings: updated });
     broadcastDevices();
@@ -320,10 +465,21 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
       ...d,
       online: onlineIds.has(d.id),
     }));
-    res.json({ devices, currentDeviceId: req.device.id });
+    res.json({
+      devices,
+      currentDeviceId: req.device.id,
+      isHost: Boolean(req.device.is_host),
+    });
   });
 
   app.patch('/api/devices/:id', requireAuth, (req, res) => {
+    // 仅允许主机重命名任意设备，或设备重命名自身
+    if (!req.device.is_host && req.device.id !== req.params.id) {
+      return res.status(403).json({
+        error: 'FORBIDDEN',
+        message: '仅电脑主机可以重命名其他设备',
+      });
+    }
     const { name } = req.body || {};
     const updated = db.renameDevice(req.params.id, name);
     if (!updated) {
@@ -333,12 +489,11 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
     res.json(updated);
   });
 
-  app.delete('/api/devices/:id', requireAuth, (req, res) => {
+  app.delete('/api/devices/:id', requireAuth, requireHost, (req, res) => {
     const ok = db.revokeDevice(req.params.id);
     if (!ok) {
       return res.status(400).json({ error: '无法移除本机或设备不存在' });
     }
-    // 断开被撤销设备的 WebSocket
     const sockets = onlineSockets.get(req.params.id);
     if (sockets) {
       for (const s of sockets) {
@@ -427,7 +582,7 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
     res.json({ ok: true });
   });
 
-  app.post('/api/conversations/:id/open-folder', requireAuth, (req, res) => {
+  app.post('/api/conversations/:id/open-folder', requireAuth, requireHost, (req, res) => {
     const conv = db.getConversation(req.params.id);
     if (!conv) return res.status(404).json({ error: '对话不存在' });
     const dir = db.getConversationFilesDir(req.params.id);
@@ -451,7 +606,6 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
     res.json({ results: db.searchMessages(q, 60) });
   });
 
-  // 发送纯文本消息
   app.post('/api/conversations/:id/messages/text', requireAuth, (req, res) => {
     const conv = db.getConversation(req.params.id);
     if (!conv) return res.status(404).json({ error: '对话不存在' });
@@ -472,7 +626,6 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
     res.status(201).json({ message: msg });
   });
 
-  // 批量上传图片/文件
   const upload = multer({
     storage: multer.diskStorage({
       destination: (req, _file, cb) => {
@@ -488,7 +641,7 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
     }),
     limits: {
       files: 50,
-      fileSize: 4 * 1024 * 1024 * 1024, // 单文件最高 4GB
+      fileSize: 4 * 1024 * 1024 * 1024,
     },
   });
 
@@ -535,7 +688,6 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
     }
   );
 
-  // 转发消息到其他对话
   app.post('/api/messages/:id/forward', requireAuth, (req, res) => {
     const targetId = req.body?.targetConversationId;
     const orig = db.getMessage(req.params.id);
@@ -560,7 +712,6 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
     res.status(201).json({ message: msg });
   });
 
-  // 删除单条消息
   app.delete('/api/messages/:id', requireAuth, (req, res) => {
     const deleted = db.deleteMessage(req.params.id);
     if (!deleted) return res.status(404).json({ error: '消息不存在' });
@@ -572,7 +723,7 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
     res.json({ ok: true });
   });
 
-  // 文件读取 / 视频 Range 流式播放 / 原图下载
+  // 文件读取 / 视频 Range 流式播放 / 安全下载（防 XSS）
   app.get('/api/files/:messageId', requireAuth, (req, res) => {
     const msg = db.getMessage(req.params.messageId);
     if (!msg || !msg.file_path) {
@@ -584,25 +735,25 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
     }
 
     const stat = fs.statSync(fullPath);
-    const mime = msg.mime_type || 'application/octet-stream';
-    const isDownload = req.query.download === '1';
+    const mime = String(msg.mime_type || 'application/octet-stream').toLowerCase();
+    const ext = path.extname(msg.file_name || '').toLowerCase();
+    const canInline =
+      req.query.download !== '1' &&
+      !DANGEROUS_EXTS.has(ext) &&
+      SAFE_INLINE_MIMES.has(mime);
+
     const encodedName = encodeURIComponent(msg.file_name || 'file');
 
-    res.setHeader('Content-Type', mime);
+    res.setHeader(
+      'Content-Type',
+      canInline ? mime : 'application/octet-stream'
+    );
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'private, max-age=86400');
-
-    if (isDownload) {
-      res.setHeader(
-        'Content-Disposition',
-        `attachment; filename*=UTF-8''${encodedName}`
-      );
-    } else {
-      res.setHeader(
-        'Content-Disposition',
-        `inline; filename*=UTF-8''${encodedName}`
-      );
-    }
+    res.setHeader(
+      'Content-Disposition',
+      `${canInline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodedName}`
+    );
 
     const range = req.headers.range;
     if (range) {
@@ -634,6 +785,25 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
       res.sendFile(path.join(webDistDir, 'index.html'));
     });
   }
+
+  // ---------- 全局安全错误处理（不泄露堆栈） ----------
+  app.use((err, _req, res, _next) => {
+    if (err instanceof multer.MulterError) {
+      return res.status(400).json({
+        error: err.code,
+        message:
+          err.code === 'LIMIT_FILE_COUNT'
+            ? '单次最多上传 50 个文件'
+            : err.code === 'LIMIT_FILE_SIZE'
+              ? '单个文件超过 4GB 限制'
+              : `上传错误：${err.message}`,
+      });
+    }
+    return res.status(500).json({
+      error: 'INTERNAL_ERROR',
+      message: '服务器内部错误，请稍后重试',
+    });
+  });
 
   // ---------- 启动与停止 ----------
   function start() {

@@ -18,7 +18,14 @@ import {
   X,
 } from 'lucide-react';
 import { api, getFileUrl, isNativeApp, setDeviceToken, setServerBaseUrl } from '../api';
-import type { Category, Conversation, DeviceInfo, Message, ServerInfo } from '../types';
+import type {
+  Category,
+  Conversation,
+  DeviceInfo,
+  Message,
+  ServerInfo,
+  ServerStats,
+} from '../types';
 import {
   CATEGORY_COLORS,
   CONVERSATION_ICONS,
@@ -46,6 +53,7 @@ export const ConnectModal: React.FC<ConnectModalProps> = ({
   onDevicesChanged,
 }) => {
   const [info, setInfo] = useState<ServerInfo | null>(null);
+  const [stats, setStats] = useState<ServerStats | null>(null);
   const [selectedIp, setSelectedIp] = useState<string>('');
   const [tab, setTab] = useState<'qr' | 'devices'>('qr');
   const [editingDeviceId, setEditingDeviceId] = useState<string | null>(null);
@@ -54,8 +62,12 @@ export const ConnectModal: React.FC<ConnectModalProps> = ({
 
   const loadInfo = async (ip?: string) => {
     try {
-      const data = await api.getServerInfo(ip);
+      const [data, st] = await Promise.all([
+        api.getServerInfo(ip),
+        api.getStats(),
+      ]);
       setInfo(data);
+      setStats(st);
       setSelectedIp(data.selectedIp);
     } catch (err: any) {
       onNotify(err.message || '获取局域网信息失败');
@@ -222,8 +234,8 @@ export const ConnectModal: React.FC<ConnectModalProps> = ({
                     </button>
                   </div>
 
-                  {/* 配对码 */}
-                  {info.authMode === 'trusted' && (
+                  {/* 配对码（仅电脑主机可见与刷新） */}
+                  {info.isHost && info.authMode === 'trusted' && info.pairCode && (
                     <div className="flex items-center justify-between bg-emerald-50 border border-emerald-200/70 rounded-xl px-3 py-2">
                       <div>
                         <div className="text-[10px] text-emerald-700">6 位配对码</div>
@@ -242,6 +254,26 @@ export const ConnectModal: React.FC<ConnectModalProps> = ({
                   )}
                 </div>
               </div>
+
+              {/* 本地存储统计 */}
+              {stats && (
+                <div className="grid grid-cols-3 gap-2 text-center">
+                  <div className="p-2.5 rounded-2xl bg-slate-50 border border-slate-200/70">
+                    <div className="text-sm font-bold text-slate-800">{stats.conversationCount}</div>
+                    <div className="text-[11px] text-slate-400">对话数</div>
+                  </div>
+                  <div className="p-2.5 rounded-2xl bg-slate-50 border border-slate-200/70">
+                    <div className="text-sm font-bold text-slate-800">{stats.fileCount}</div>
+                    <div className="text-[11px] text-slate-400">已存文件</div>
+                  </div>
+                  <div className="p-2.5 rounded-2xl bg-slate-50 border border-slate-200/70">
+                    <div className="text-sm font-bold text-emerald-700">
+                      {formatFileSize(stats.totalBytes)}
+                    </div>
+                    <div className="text-[11px] text-slate-400">占用空间</div>
+                  </div>
+                </div>
+              )}
 
               {/* 安全模式开关 */}
               <div className="flex items-center justify-between p-3.5 rounded-2xl border border-slate-200 bg-white">
@@ -264,12 +296,14 @@ export const ConnectModal: React.FC<ConnectModalProps> = ({
                     </div>
                   </div>
                 </div>
-                <button
-                  onClick={handleToggleAuthMode}
-                  className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-medium text-slate-700 shrink-0 cursor-pointer"
-                >
-                  切换
-                </button>
+                {info.isHost && (
+                  <button
+                    onClick={handleToggleAuthMode}
+                    className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-medium text-slate-700 shrink-0 cursor-pointer"
+                  >
+                    切换
+                  </button>
+                )}
               </div>
 
               {isNativeApp() && (
@@ -359,17 +393,19 @@ export const ConnectModal: React.FC<ConnectModalProps> = ({
 
                     {!isEditing && (
                       <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          onClick={() => {
-                            setEditingDeviceId(dev.id);
-                            setEditingName(dev.name);
-                          }}
-                          className="p-1.5 rounded-lg hover:bg-white text-slate-500 hover:text-slate-800 cursor-pointer"
-                          title="重命名设备"
-                        >
-                          <Pencil className="w-4 h-4" />
-                        </button>
-                        {!dev.is_host && (
+                        {(info?.isHost || isCurrent) && (
+                          <button
+                            onClick={() => {
+                              setEditingDeviceId(dev.id);
+                              setEditingName(dev.name);
+                            }}
+                            className="p-1.5 rounded-lg hover:bg-white text-slate-500 hover:text-slate-800 cursor-pointer"
+                            title="重命名设备"
+                          >
+                            <Pencil className="w-4 h-4" />
+                          </button>
+                        )}
+                        {info?.isHost && !dev.is_host && (
                           <button
                             onClick={() => handleRevoke(dev)}
                             className="p-1.5 rounded-lg hover:bg-rose-50 text-slate-400 hover:text-rose-600 cursor-pointer"

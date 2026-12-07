@@ -38,6 +38,15 @@ export function App() {
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>('all');
   const [unreadCounts, setUnreadCounts] = useState<Record<string, number>>({});
   const [canOpenFolder, setCanOpenFolder] = useState(false);
+  const [wsConnected, setWsConnected] = useState(true);
+  const [darkMode, setDarkMode] = useState<boolean>(
+    () => localStorage.getItem('landrop_dark_mode') === '1'
+  );
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', darkMode);
+    localStorage.setItem('landrop_dark_mode', darkMode ? '1' : '0');
+  }, [darkMode]);
 
   // 移动端双视图切换（列表 <-> 聊天）
   const [mobileShowChat, setMobileShowChat] = useState(false);
@@ -180,6 +189,7 @@ export function App() {
       ws = new WebSocket(wsUrl);
 
       ws.onopen = () => {
+        setWsConnected(true);
         pingTimer = window.setInterval(() => {
           if (ws?.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: 'ping' }));
@@ -229,6 +239,7 @@ export function App() {
           return;
         }
         if (!disposed) {
+          setWsConnected(false);
           reconnectTimer = window.setTimeout(connect, 2500);
         }
       };
@@ -395,7 +406,13 @@ export function App() {
   }
 
   return (
-    <div className="h-full w-full flex bg-slate-100 overflow-hidden relative">
+    <div className="h-full w-full flex flex-col bg-slate-100 overflow-hidden relative">
+      {!wsConnected && (
+        <div className="w-full px-3 py-1.5 bg-amber-500 text-white text-xs font-medium text-center shrink-0">
+          局域网实时连接已断开，正在自动重连...（请检查 Wi-Fi 或电脑端状态）
+        </div>
+      )}
+      <div className="flex-1 flex min-h-0 overflow-hidden relative">
       {/* 左侧边栏：桌面端常驻，移动端未打开聊天时显示 */}
       <div
         className={`w-full md:w-80 lg:w-[340px] h-full shrink-0 ${
@@ -413,6 +430,8 @@ export function App() {
           unreadCounts={unreadCounts}
           searchQuery={searchQuery}
           searchResults={searchResults}
+          darkMode={darkMode}
+          onToggleDarkMode={() => setDarkMode((d) => !d)}
           onSearchChange={setSearchQuery}
           onSelectConversation={handleSelectConversation}
           onSelectCategory={setSelectedCategoryId}
@@ -523,6 +542,7 @@ export function App() {
           {toast}
         </div>
       )}
+      </div>
     </div>
   );
 }

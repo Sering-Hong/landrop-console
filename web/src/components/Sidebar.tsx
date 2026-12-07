@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   FolderPlus,
+  Moon,
   MoreHorizontal,
   Pencil,
   Pin,
@@ -8,6 +9,7 @@ import {
   QrCode,
   Search,
   Settings2,
+  Sun,
   Trash2,
   X,
   Zap,
@@ -26,6 +28,8 @@ interface Props {
   unreadCounts: Record<string, number>;
   searchQuery: string;
   searchResults: SearchResult[];
+  darkMode: boolean;
+  onToggleDarkMode: () => void;
   onSearchChange: (q: string) => void;
   onSelectConversation: (id: string) => void;
   onSelectCategory: (id: string) => void;
@@ -48,6 +52,8 @@ export const Sidebar: React.FC<Props> = ({
   unreadCounts,
   searchQuery,
   searchResults,
+  darkMode,
+  onToggleDarkMode,
   onSearchChange,
   onSelectConversation,
   onSelectCategory,
@@ -134,6 +140,13 @@ export const Sidebar: React.FC<Props> = ({
             >
               <QrCode className="w-4 h-4" />
               <span className="hidden sm:inline">设备</span>
+            </button>
+            <button
+              onClick={onToggleDarkMode}
+              title={darkMode ? '切换浅色模式' : '切换深色模式'}
+              className="p-2 rounded-xl hover:bg-slate-100 text-slate-600 hover:text-slate-900 transition cursor-pointer"
+            >
+              {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
             <button
               onClick={onCreateConversation}

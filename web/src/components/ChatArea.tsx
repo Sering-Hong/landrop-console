@@ -546,8 +546,8 @@ export const ChatArea: React.FC<Props> = ({
                       )}
                     </div>
 
-                    {/* 悬浮快捷操作条 */}
-                    <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 flex items-center gap-0.5 bg-white/95 border border-slate-200/80 rounded-xl p-1 shadow-xs transition shrink-0">
+                    {/* 悬浮快捷操作条（移动端默认柔和显示，桌面端悬停显示） */}
+                    <div className="opacity-80 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 flex items-center gap-0.5 bg-white/95 border border-slate-200/80 rounded-xl p-1 shadow-xs transition shrink-0">
                       {msg.type === 'text' && (
                         <button
                           onClick={() => handleCopyText(msg)}

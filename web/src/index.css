@@ -11,6 +11,18 @@
   }
 }
 
+/* 全局精致深色模式（保留图片、视频、二维码原色） */
+html.dark {
+  filter: invert(0.9) hue-rotate(180deg);
+  background-color: #0b1120;
+}
+
+html.dark img,
+html.dark video,
+html.dark canvas {
+  filter: invert(1) hue-rotate(180deg);
+}
+
 /* 精致细滚动条 */
 ::-webkit-scrollbar {
   width: 6px;

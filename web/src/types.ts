@@ -93,5 +93,13 @@ export interface ServerInfo {
   baseUrl: string;
   pairUrl: string;
   qrDataUrl: string;
+  isHost: boolean;
   canOpenFolder: boolean;
+}
+
+export interface ServerStats {
+  conversationCount: number;
+  messageCount: number;
+  fileCount: number;
+  totalBytes: number;
 }

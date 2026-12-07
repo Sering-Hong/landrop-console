@@ -6,6 +6,7 @@ import type {
   Message,
   SearchResult,
   ServerInfo,
+  ServerStats,
 } from './types';
 
 const TOKEN_KEY = 'landrop_device_token';
@@ -119,6 +120,8 @@ export const api = {
 
   getServerInfo: (ip?: string) =>
     request<ServerInfo>(`/api/server-info${ip ? `?ip=${encodeURIComponent(ip)}` : ''}`),
+
+  getStats: () => request<ServerStats>('/api/stats'),
 
   updateSettings: (payload: {
     hostName?: string;
