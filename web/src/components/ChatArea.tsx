@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
   ArrowLeft,
   Check,
   Copy,
@@ -117,7 +118,9 @@ export const ChatArea: React.FC<Props> = ({
   const [dragging, setDragging] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
 
+  const listRef = useRef<HTMLDivElement>(null);
   const listEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
@@ -128,6 +131,21 @@ export const ChatArea: React.FC<Props> = ({
   useEffect(() => {
     listEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, conversation?.id]);
+
+  // 输入框随内容自动增高（移动端单行起步更省空间）
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 128)}px`;
+  }, [input]);
+
+  const handleListScroll = () => {
+    const el = listRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setShowScrollBottom(distanceFromBottom > 240);
+  };
 
   // 预生成待发送图片的缩略图 URL
   const stagedPreviews = useMemo(() => {
@@ -356,7 +374,11 @@ export const ChatArea: React.FC<Props> = ({
       </header>
 
       {/* 消息滚动区 */}
-      <div className="flex-1 overflow-y-auto px-3 sm:px-6 py-4 space-y-4">
+      <div
+        ref={listRef}
+        onScroll={handleListScroll}
+        className="flex-1 overflow-y-auto overflow-x-hidden px-3 sm:px-6 py-4 space-y-4"
+      >
         {messages.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center py-16">
             <div className="w-16 h-16 rounded-3xl bg-white shadow-xs border border-slate-200/70 flex items-center justify-center text-3xl mb-4">
@@ -403,13 +425,13 @@ export const ChatArea: React.FC<Props> = ({
                   </div>
 
                   <div
-                    className={`flex items-end gap-2 max-w-[90%] sm:max-w-[76%] ${
-                      isMine ? 'flex-row-reverse' : ''
+                    className={`flex flex-col gap-1 max-w-[92%] sm:max-w-[78%] ${
+                      isMine ? 'items-end' : 'items-start'
                     }`}
                   >
                     {/* 消息主体 */}
                     <div
-                      className={`rounded-2xl shadow-xs overflow-hidden ${
+                      className={`max-w-full rounded-2xl shadow-xs overflow-hidden ${
                         msg.type === 'text'
                           ? isMine
                             ? 'bg-[#d9f7e6] text-slate-900 rounded-tr-sm border border-emerald-200/80 px-3.5 py-2.5'
@@ -426,13 +448,13 @@ export const ChatArea: React.FC<Props> = ({
 
                       {/* 2. 图片（原图） */}
                       {msg.type === 'image' && (
-                        <div className="max-w-xs sm:max-w-sm">
+                        <div className="w-[min(78vw,320px)]">
                           <img
                             src={getFileUrl(msg.id)}
                             alt={msg.file_name || '图片'}
                             loading="lazy"
                             onClick={() => onPreviewImage(msg)}
-                            className="w-full max-h-80 object-cover cursor-zoom-in bg-slate-100 hover:opacity-95 transition"
+                            className="w-full max-h-72 object-cover cursor-zoom-in bg-slate-100 hover:opacity-95 transition"
                           />
                           <div className="px-3 py-2 flex items-center justify-between gap-2 bg-white">
                             <div className="min-w-0">
@@ -446,14 +468,14 @@ export const ChatArea: React.FC<Props> = ({
                             <a
                               href={getFileUrl(msg.id, true)}
                               download={msg.file_name || undefined}
-                              className="p-1.5 rounded-lg bg-slate-100 hover:bg-emerald-50 text-slate-600 hover:text-emerald-600 transition shrink-0"
+                              className="p-2 rounded-xl bg-slate-100 hover:bg-emerald-50 text-slate-600 hover:text-emerald-600 transition shrink-0"
                               title="下载原图"
                             >
                               <Download className="w-4 h-4" />
                             </a>
                           </div>
                           {msg.content && (
-                            <div className="px-3 pb-2.5 text-xs text-slate-600 border-t border-slate-100 pt-2 whitespace-pre-wrap">
+                            <div className="px-3 pb-2.5 text-xs text-slate-600 border-t border-slate-100 pt-2 whitespace-pre-wrap break-words">
                               {msg.content}
                             </div>
                           )}
@@ -462,12 +484,12 @@ export const ChatArea: React.FC<Props> = ({
 
                       {/* 3. 视频 */}
                       {msg.type === 'video' && (
-                        <div className="max-w-xs sm:max-w-md">
+                        <div className="w-[min(80vw,360px)]">
                           <video
                             src={getFileUrl(msg.id)}
                             controls
                             preload="metadata"
-                            className="w-full max-h-72 bg-black"
+                            className="w-full max-h-64 bg-black"
                           />
                           <div className="px-3 py-2 flex items-center justify-between gap-2">
                             <div className="min-w-0">
@@ -481,7 +503,7 @@ export const ChatArea: React.FC<Props> = ({
                             <a
                               href={getFileUrl(msg.id, true)}
                               download={msg.file_name || undefined}
-                              className="p-1.5 rounded-lg bg-slate-100 hover:bg-emerald-50 text-slate-600 hover:text-emerald-600 transition shrink-0"
+                              className="p-2 rounded-xl bg-slate-100 hover:bg-emerald-50 text-slate-600 hover:text-emerald-600 transition shrink-0"
                               title="下载视频"
                             >
                               <Download className="w-4 h-4" />
@@ -492,7 +514,7 @@ export const ChatArea: React.FC<Props> = ({
 
                       {/* 4. 音频 */}
                       {msg.type === 'audio' && (
-                        <div className="p-3 w-64 sm:w-80">
+                        <div className="p-3 w-[min(78vw,300px)]">
                           <div className="flex items-center justify-between gap-2 mb-2">
                             <div className="text-xs font-medium text-slate-700 truncate">
                               {msg.file_name}
@@ -500,7 +522,7 @@ export const ChatArea: React.FC<Props> = ({
                             <a
                               href={getFileUrl(msg.id, true)}
                               download={msg.file_name || undefined}
-                              className="text-slate-400 hover:text-emerald-600"
+                              className="p-1 text-slate-400 hover:text-emerald-600 shrink-0"
                             >
                               <Download className="w-4 h-4" />
                             </a>
@@ -515,13 +537,13 @@ export const ChatArea: React.FC<Props> = ({
 
                       {/* 5. 通用文件卡片 */}
                       {msg.type === 'file' && (
-                        <div className="p-3 w-64 sm:w-80">
-                          <div className="flex items-center gap-3">
-                            <div className="w-11 h-11 rounded-xl bg-slate-50 border border-slate-200/70 flex items-center justify-center shrink-0">
+                        <div className="p-3 w-[min(78vw,300px)]">
+                          <div className="flex items-center gap-2.5">
+                            <div className="w-10 h-10 rounded-xl bg-slate-50 border border-slate-200/70 flex items-center justify-center shrink-0">
                               {getFileIcon(msg.file_name)}
                             </div>
                             <div className="flex-1 min-w-0">
-                              <div className="text-sm font-medium text-slate-800 truncate">
+                              <div className="text-xs sm:text-sm font-medium text-slate-800 truncate">
                                 {msg.file_name}
                               </div>
                               <div className="text-[11px] text-slate-400 mt-0.5">
@@ -538,7 +560,7 @@ export const ChatArea: React.FC<Props> = ({
                             </a>
                           </div>
                           {msg.content && (
-                            <div className="mt-2 pt-2 border-t border-slate-100 text-xs text-slate-600 whitespace-pre-wrap">
+                            <div className="mt-2 pt-2 border-t border-slate-100 text-xs text-slate-600 whitespace-pre-wrap break-words">
                               {msg.content}
                             </div>
                           )}
@@ -546,44 +568,44 @@ export const ChatArea: React.FC<Props> = ({
                       )}
                     </div>
 
-                    {/* 悬浮快捷操作条（移动端默认柔和显示，桌面端悬停显示） */}
-                    <div className="opacity-80 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 flex items-center gap-0.5 bg-white/95 border border-slate-200/80 rounded-xl p-1 shadow-xs transition shrink-0">
+                    {/* 快捷操作条放在气泡下方，彻底避免移动端横向挤出屏幕 */}
+                    <div className="flex items-center gap-1 text-[11px] text-slate-400 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition px-0.5">
                       {msg.type === 'text' && (
                         <button
                           onClick={() => handleCopyText(msg)}
-                          title="复制文本"
-                          className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 hover:text-emerald-600 cursor-pointer"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/80 hover:bg-white active:bg-slate-100 border border-slate-200/70 text-slate-600 hover:text-emerald-600 cursor-pointer"
                         >
                           {copiedId === msg.id ? (
-                            <Check className="w-3.5 h-3.5 text-emerald-600" />
+                            <Check className="w-3 h-3 text-emerald-600" />
                           ) : (
-                            <Copy className="w-3.5 h-3.5" />
+                            <Copy className="w-3 h-3" />
                           )}
+                          <span>{copiedId === msg.id ? '已复制' : '复制'}</span>
                         </button>
                       )}
                       {msg.type !== 'text' && (
                         <a
                           href={getFileUrl(msg.id, true)}
                           download={msg.file_name || undefined}
-                          title="下载"
-                          className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 hover:text-emerald-600"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/80 hover:bg-white active:bg-slate-100 border border-slate-200/70 text-slate-600 hover:text-emerald-600"
                         >
-                          <Download className="w-3.5 h-3.5" />
+                          <Download className="w-3 h-3" />
+                          <span>下载</span>
                         </a>
                       )}
                       <button
                         onClick={() => onForwardMessage(msg)}
-                        title="转发到其他对话"
-                        className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 hover:text-blue-600 cursor-pointer"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/80 hover:bg-white active:bg-slate-100 border border-slate-200/70 text-slate-600 hover:text-blue-600 cursor-pointer"
                       >
-                        <Forward className="w-3.5 h-3.5" />
+                        <Forward className="w-3 h-3" />
+                        <span>转发</span>
                       </button>
                       <button
                         onClick={() => onDeleteMessage(msg)}
-                        title="删除"
-                        className="p-1.5 rounded-lg hover:bg-rose-50 text-slate-400 hover:text-rose-600 cursor-pointer"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/80 hover:bg-rose-50 active:bg-rose-100 border border-slate-200/70 text-slate-400 hover:text-rose-600 cursor-pointer"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <Trash2 className="w-3 h-3" />
+                        <span>删除</span>
                       </button>
                     </div>
                   </div>
@@ -594,6 +616,17 @@ export const ChatArea: React.FC<Props> = ({
         )}
         <div ref={listEndRef} />
       </div>
+
+      {/* 回到底部悬浮按钮 */}
+      {showScrollBottom && (
+        <button
+          onClick={() => listEndRef.current?.scrollIntoView({ behavior: 'smooth' })}
+          className="absolute right-4 bottom-32 z-20 px-3 py-1.5 rounded-full bg-white/95 border border-slate-200 shadow-md text-xs font-medium text-slate-700 hover:text-emerald-600 flex items-center gap-1 cursor-pointer"
+        >
+          <ArrowDown className="w-3.5 h-3.5" />
+          最新消息
+        </button>
+      )}
 
       {/* 上传进度条 */}
       {uploading && (
@@ -715,18 +748,18 @@ export const ChatArea: React.FC<Props> = ({
         <div className="flex items-end gap-2">
           <textarea
             ref={textareaRef}
-            rows={2}
+            rows={1}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
             placeholder={`发送到「${conversation.name}」...`}
-            className="flex-1 resize-none rounded-2xl bg-slate-100/90 focus:bg-white border border-transparent focus:border-emerald-400 px-3.5 py-2.5 text-sm text-slate-800 placeholder:text-slate-400 outline-none transition max-h-36"
+            className="flex-1 resize-none rounded-2xl bg-slate-100/90 focus:bg-white border border-transparent focus:border-emerald-400 px-3.5 py-2.5 text-sm text-slate-800 placeholder:text-slate-400 outline-none transition max-h-32 leading-5"
           />
           <button
             onClick={handleSend}
             disabled={sending || (!input.trim() && stagedFiles.length === 0)}
-            className="h-11 px-4 sm:px-5 rounded-2xl bg-emerald-500 hover:bg-emerald-600 active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold text-sm flex items-center gap-1.5 shadow-sm shadow-emerald-500/20 transition shrink-0 cursor-pointer"
+            className="h-10 px-4 sm:px-5 rounded-2xl bg-emerald-500 hover:bg-emerald-600 active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold text-sm flex items-center gap-1.5 shadow-sm shadow-emerald-500/20 transition shrink-0 cursor-pointer"
           >
             <Send className="w-4 h-4" />
             <span className="hidden sm:inline">发送</span>

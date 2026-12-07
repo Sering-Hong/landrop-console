@@ -303,13 +303,13 @@ export const Sidebar: React.FC<Props> = ({
                   </div>
                 </div>
 
-                {/* 更多操作按钮 */}
+                {/* 更多操作按钮（移动端常驻可见，避免 hover 点不到） */}
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
                     setMenuOpenId(menuOpenId === conv.id ? null : conv.id);
                   }}
-                  className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded-lg hover:bg-slate-200/70 text-slate-500 transition shrink-0 cursor-pointer"
+                  className="opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 p-2 rounded-xl hover:bg-slate-200/70 active:bg-slate-200 text-slate-500 transition shrink-0 cursor-pointer"
                   title="对话选项"
                 >
                   <MoreHorizontal className="w-4 h-4" />

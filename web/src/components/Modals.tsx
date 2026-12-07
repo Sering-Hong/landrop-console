@@ -505,10 +505,10 @@ export const ConversationModal: React.FC<ConversationModalProps> = ({
     >
       <form
         onSubmit={handleSubmit}
-        className="w-full max-w-md bg-white rounded-3xl shadow-2xl border border-slate-200 overflow-hidden"
+        className="w-full max-w-md bg-white rounded-3xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[85dvh]"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+        <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between shrink-0">
           <h3 className="font-bold text-slate-900 text-base">
             {editing ? '编辑对话设置' : '新建传输对话'}
           </h3>
@@ -521,7 +521,7 @@ export const ConversationModal: React.FC<ConversationModalProps> = ({
           </button>
         </div>
 
-        <div className="p-5 space-y-4">
+        <div className="p-5 space-y-4 overflow-y-auto flex-1">
           <div>
             <label className="block text-xs font-medium text-slate-600 mb-1.5">
               选择图标
@@ -603,7 +603,7 @@ export const ConversationModal: React.FC<ConversationModalProps> = ({
           </label>
         </div>
 
-        <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-100 flex justify-end gap-2">
+        <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-100 flex justify-end gap-2 shrink-0">
           <button
             type="button"
             onClick={onClose}
@@ -658,10 +658,10 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md bg-white rounded-3xl shadow-2xl border border-slate-200 overflow-hidden"
+        className="w-full max-w-md bg-white rounded-3xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[85dvh]"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+        <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between shrink-0">
           <h3 className="font-bold text-slate-900 text-base">管理对话分类</h3>
           <button
             onClick={onClose}
@@ -671,7 +671,7 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
           </button>
         </div>
 
-        <div className="p-5 space-y-4">
+        <div className="p-5 space-y-4 overflow-y-auto flex-1">
           <form onSubmit={handleAdd} className="space-y-3">
             <div className="flex gap-2">
               <input
