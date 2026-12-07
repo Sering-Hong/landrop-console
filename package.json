@@ -1,0 +1,84 @@
+{
+  "name": "landrop-console",
+  "version": "1.0.0",
+  "description": "局域网多对话文件、照片与文字互传控制台（仿微信传输助手 Pro）",
+  "author": "Sering-Hong <shuying0623z@gmail.com>",
+  "homepage": "https://github.com/Sering-Hong/landrop-console",
+  "main": "electron/main.js",
+  "scripts": {
+    "dev:server": "node server/index.js",
+    "dev:web": "npm --prefix web run dev",
+    "build:web": "npm --prefix web run build",
+    "start": "node server/index.js",
+    "electron": "electron .",
+    "dev:electron": "npm run build:web && electron .",
+    "pack:linux": "npm run build:web && electron-builder --linux",
+    "pack:win": "npm run build:web && electron-builder --win",
+    "test": "node --test server/test/api.test.js"
+  },
+  "build": {
+    "appId": "com.seringhong.landrop",
+    "productName": "LanDrop Console",
+    "directories": {
+      "buildResources": "build",
+      "output": "release"
+    },
+    "files": [
+      "electron/**/*",
+      "server/**/*",
+      "!server/test/**/*",
+      "web/dist/**/*",
+      "package.json"
+    ],
+    "win": {
+      "icon": "build/icon.png",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        },
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ],
+      "artifactName": "LanDrop-Console-${version}-Windows-${arch}-Setup.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    },
+    "portable": {
+      "artifactName": "LanDrop-Console-${version}-Windows-${arch}-Portable.exe"
+    },
+    "linux": {
+      "icon": "build/icon.png",
+      "category": "Network",
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": ["x64"]
+        },
+        {
+          "target": "deb",
+          "arch": ["x64"]
+        }
+      ],
+      "artifactName": "LanDrop-Console-${version}-Linux-${arch}.${ext}"
+    }
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "multer": "^1.4.5-lts.1",
+    "qrcode": "^1.5.4",
+    "uuid": "^10.0.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  }
+}

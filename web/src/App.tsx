@@ -1,0 +1,530 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  api,
+  buildWsUrl,
+  getServerBaseUrl,
+  isNativeApp,
+  setDeviceToken,
+} from './api';
+import { ChatArea } from './components/ChatArea';
+import { MediaDrawer } from './components/MediaDrawer';
+import {
+  CategoryModal,
+  ConnectModal,
+  ConversationModal,
+  ForwardModal,
+  LightboxModal,
+} from './components/Modals';
+import { PairingScreen } from './components/PairingScreen';
+import { Sidebar } from './components/Sidebar';
+import type {
+  AuthStatus,
+  Category,
+  Conversation,
+  DeviceInfo,
+  Message,
+  SearchResult,
+} from './types';
+
+export function App() {
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+
+  const [devices, setDevices] = useState<DeviceInfo[]>([]);
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [activeConvId, setActiveConvId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [selectedCategoryId, setSelectedCategoryId] = useState<string>('all');
+  const [unreadCounts, setUnreadCounts] = useState<Record<string, number>>({});
+  const [canOpenFolder, setCanOpenFolder] = useState(false);
+
+  // 移动端双视图切换（列表 <-> 聊天）
+  const [mobileShowChat, setMobileShowChat] = useState(false);
+
+  // 搜索
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
+
+  // 上传进度
+  const [uploading, setUploading] = useState<{
+    percent: number;
+    speed: number;
+    count: number;
+  } | null>(null);
+
+  // 弹窗状态
+  const [connectOpen, setConnectOpen] = useState(false);
+  const [convModalOpen, setConvModalOpen] = useState(false);
+  const [editingConv, setEditingConv] = useState<Conversation | null>(null);
+  const [catModalOpen, setCatModalOpen] = useState(false);
+  const [mediaDrawerOpen, setMediaDrawerOpen] = useState(false);
+  const [forwardingMsg, setForwardingMsg] = useState<Message | null>(null);
+  const [lightboxId, setLightboxId] = useState<string | null>(null);
+
+  // Toast 提示
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimer = useRef<number | null>(null);
+
+  const activeConvIdRef = useRef<string | null>(null);
+  activeConvIdRef.current = activeConvId;
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), 2600);
+  }, []);
+
+  // 1. 检查认证与设备状态
+  const checkAuth = useCallback(async () => {
+    setAuthLoading(true);
+    if (isNativeApp() && !getServerBaseUrl()) {
+      setAuthStatus({
+        authenticated: false,
+        isHost: false,
+        authMode: 'trusted',
+        hostName: 'LanDrop 主机',
+      });
+      setAuthLoading(false);
+      return;
+    }
+    try {
+      const status = await api.getAuthStatus();
+      if (status.token) {
+        setDeviceToken(status.token);
+      }
+      setAuthStatus(status);
+    } catch (err: any) {
+      setAuthStatus({
+        authenticated: false,
+        isHost: false,
+        authMode: 'trusted',
+        hostName: 'LanDrop 主机',
+      });
+      showToast(err.message || '连接电脑主机失败，请检查地址和 Wi-Fi');
+    } finally {
+      setAuthLoading(false);
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    checkAuth();
+  }, [checkAuth]);
+
+  // 2. 加载核心数据
+  const loadBootstrap = useCallback(async () => {
+    try {
+      const [catRes, convRes, devRes, infoRes] = await Promise.all([
+        api.getCategories(),
+        api.getConversations(),
+        api.getDevices(),
+        api.getServerInfo(),
+      ]);
+      setCategories(catRes.categories);
+      setConversations(convRes.conversations);
+      setDevices(devRes.devices);
+      setCanOpenFolder(infoRes.canOpenFolder);
+
+      if (!activeConvIdRef.current && convRes.conversations.length > 0) {
+        setActiveConvId(convRes.conversations[0].id);
+      }
+    } catch (err: any) {
+      if (err.status === 401) {
+        setDeviceToken('');
+        checkAuth();
+      }
+    }
+  }, [checkAuth]);
+
+  useEffect(() => {
+    if (authStatus?.authenticated) {
+      loadBootstrap();
+    }
+  }, [authStatus?.authenticated, loadBootstrap]);
+
+  // 3. 加载当前对话消息
+  const loadMessages = useCallback(async (convId: string) => {
+    try {
+      const res = await api.getMessages(convId, { limit: 300 });
+      setMessages(res.messages);
+    } catch (err: any) {
+      showToast(err.message || '加载消息失败');
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    if (authStatus?.authenticated && activeConvId) {
+      loadMessages(activeConvId);
+      setUnreadCounts((prev) => {
+        if (!prev[activeConvId]) return prev;
+        const next = { ...prev };
+        delete next[activeConvId];
+        return next;
+      });
+    }
+  }, [authStatus?.authenticated, activeConvId, loadMessages]);
+
+  // 4. WebSocket 实时同步（含断线重连 + 心跳）
+  useEffect(() => {
+    if (!authStatus?.authenticated) return;
+
+    let ws: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let pingTimer: number | null = null;
+    let disposed = false;
+
+    const connect = () => {
+      if (disposed) return;
+      const wsUrl = buildWsUrl();
+
+      ws = new WebSocket(wsUrl);
+
+      ws.onopen = () => {
+        pingTimer = window.setInterval(() => {
+          if (ws?.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'ping' }));
+          }
+        }, 25000);
+      };
+
+      ws.onmessage = (evt) => {
+        try {
+          const { event, payload } = JSON.parse(evt.data);
+          if (event === 'message:created') {
+            const msg: Message = payload.message;
+            if (msg.conversation_id === activeConvIdRef.current) {
+              setMessages((prev) =>
+                prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
+              );
+            } else {
+              setUnreadCounts((prev) => ({
+                ...prev,
+                [msg.conversation_id]: (prev[msg.conversation_id] || 0) + 1,
+              }));
+            }
+          } else if (event === 'message:deleted') {
+            if (payload.conversationId === activeConvIdRef.current) {
+              setMessages((prev) => prev.filter((m) => m.id !== payload.id));
+            }
+          } else if (event === 'conversation:cleared') {
+            if (payload.conversationId === activeConvIdRef.current) {
+              setMessages([]);
+            }
+          } else if (event === 'conversations:updated') {
+            setConversations(payload.conversations);
+          } else if (event === 'categories:updated') {
+            setCategories(payload.categories);
+          } else if (event === 'devices:updated') {
+            setDevices(payload.devices);
+          }
+        } catch (_) {}
+      };
+
+      ws.onclose = (e) => {
+        if (pingTimer) window.clearInterval(pingTimer);
+        if (e.code === 4003) {
+          // 设备被电脑端撤销信任
+          setDeviceToken('');
+          checkAuth();
+          return;
+        }
+        if (!disposed) {
+          reconnectTimer = window.setTimeout(connect, 2500);
+        }
+      };
+    };
+
+    connect();
+
+    return () => {
+      disposed = true;
+      if (pingTimer) window.clearInterval(pingTimer);
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      ws?.close();
+    };
+  }, [authStatus?.authenticated, checkAuth]);
+
+  // 5. 全局搜索防抖
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (!q || !authStatus?.authenticated) {
+      setSearchResults([]);
+      return;
+    }
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await api.searchMessages(q);
+        setSearchResults(res.results);
+      } catch (_) {}
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery, authStatus?.authenticated]);
+
+  const activeConversation = useMemo(
+    () => conversations.find((c) => c.id === activeConvId) || null,
+    [conversations, activeConvId]
+  );
+
+  const imageMessages = useMemo(
+    () => messages.filter((m) => m.type === 'image'),
+    [messages]
+  );
+
+  // ---------- 交互处理 ----------
+  const handleSelectConversation = (id: string) => {
+    setActiveConvId(id);
+    setMobileShowChat(true);
+    setMediaDrawerOpen(false);
+  };
+
+  const handleSaveConversation = async (payload: {
+    name: string;
+    icon: string;
+    categoryId: string | null;
+    description: string;
+    pinned: boolean;
+  }) => {
+    if (editingConv) {
+      await api.updateConversation(editingConv.id, payload);
+      showToast('对话设置已更新');
+    } else {
+      const created = await api.createConversation(payload);
+      setActiveConvId(created.id);
+      setMobileShowChat(true);
+      showToast(`已创建对话「${created.name}」`);
+    }
+  };
+
+  const handleTogglePin = async (conv: Conversation) => {
+    await api.updateConversation(conv.id, { pinned: !conv.pinned });
+    showToast(conv.pinned ? '已取消置顶' : '已置顶对话');
+  };
+
+  const handleDeleteConversation = async (conv: Conversation) => {
+    if (
+      !confirm(
+        `确定删除对话「${conv.name}」吗？该对话下的所有聊天记录与本地文件都将被清理。`
+      )
+    ) {
+      return;
+    }
+    await api.deleteConversation(conv.id);
+    if (activeConvId === conv.id) {
+      const remaining = conversations.filter((c) => c.id !== conv.id);
+      setActiveConvId(remaining[0]?.id || null);
+      setMessages([]);
+    }
+    showToast(`已删除对话「${conv.name}」`);
+  };
+
+  const handleClearConversation = async () => {
+    if (!activeConversation) return;
+    if (
+      !confirm(
+        `确定清空「${activeConversation.name}」中的所有消息和文件吗？对话本身会保留。`
+      )
+    ) {
+      return;
+    }
+    await api.clearConversation(activeConversation.id);
+    setMessages([]);
+    showToast('已清空当前对话记录');
+  };
+
+  const handleSendText = async (text: string) => {
+    if (!activeConvId) return;
+    await api.sendTextMessage(activeConvId, text);
+  };
+
+  const handleUploadFiles = async (files: File[], caption: string) => {
+    if (!activeConvId || files.length === 0) return;
+    setUploading({ percent: 0, speed: 0, count: files.length });
+    try {
+      await api.uploadFiles(activeConvId, files, caption, (percent, speed) => {
+        setUploading({ percent, speed, count: files.length });
+      });
+      showToast(`成功发送 ${files.length} 个文件`);
+    } finally {
+      setUploading(null);
+    }
+  };
+
+  const handleDeleteMessage = async (msg: Message) => {
+    await api.deleteMessage(msg.id);
+    setMessages((prev) => prev.filter((m) => m.id !== msg.id));
+  };
+
+  const handleForward = async (targetConvId: string) => {
+    if (!forwardingMsg) return;
+    await api.forwardMessage(forwardingMsg.id, targetConvId);
+    const target = conversations.find((c) => c.id === targetConvId);
+    showToast(`已转发到「${target?.name || '目标对话'}」`);
+  };
+
+  const handleOpenFolder = async () => {
+    if (!activeConvId) return;
+    const res = await api.openConversationFolder(activeConvId);
+    if (!res.ok) {
+      showToast(res.message || `本地路径：${res.dir}`);
+    }
+  };
+
+  if (authLoading) {
+    return (
+      <div className="h-full w-full flex items-center justify-center bg-slate-50 text-slate-400 text-sm">
+        正在连接 LanDrop 控制台...
+      </div>
+    );
+  }
+
+  if (!authStatus?.authenticated) {
+    return (
+      <PairingScreen
+        authStatus={
+          authStatus || {
+            authenticated: false,
+            isHost: false,
+            authMode: 'trusted',
+            hostName: 'LanDrop 主机',
+          }
+        }
+        needServerUrl={isNativeApp()}
+        onPaired={checkAuth}
+      />
+    );
+  }
+
+  return (
+    <div className="h-full w-full flex bg-slate-100 overflow-hidden relative">
+      {/* 左侧边栏：桌面端常驻，移动端未打开聊天时显示 */}
+      <div
+        className={`w-full md:w-80 lg:w-[340px] h-full shrink-0 ${
+          mobileShowChat ? 'hidden md:block' : 'block'
+        }`}
+      >
+        <Sidebar
+          hostName={authStatus.hostName}
+          currentDevice={authStatus.device}
+          devices={devices}
+          categories={categories}
+          conversations={conversations}
+          activeConversationId={activeConvId}
+          selectedCategoryId={selectedCategoryId}
+          unreadCounts={unreadCounts}
+          searchQuery={searchQuery}
+          searchResults={searchResults}
+          onSearchChange={setSearchQuery}
+          onSelectConversation={handleSelectConversation}
+          onSelectCategory={setSelectedCategoryId}
+          onOpenConnect={() => setConnectOpen(true)}
+          onCreateConversation={() => {
+            setEditingConv(null);
+            setConvModalOpen(true);
+          }}
+          onEditConversation={(conv) => {
+            setEditingConv(conv);
+            setConvModalOpen(true);
+          }}
+          onTogglePin={handleTogglePin}
+          onDeleteConversation={handleDeleteConversation}
+          onOpenCategoryManager={() => setCatModalOpen(true)}
+        />
+      </div>
+
+      {/* 右侧主聊天区 */}
+      <main
+        className={`flex-1 h-full min-w-0 ${
+          mobileShowChat ? 'block' : 'hidden md:block'
+        }`}
+      >
+        <ChatArea
+          conversation={activeConversation}
+          messages={messages}
+          currentDevice={authStatus.device}
+          canOpenFolder={canOpenFolder}
+          uploading={uploading}
+          onBackMobile={() => setMobileShowChat(false)}
+          onSendText={handleSendText}
+          onUploadFiles={handleUploadFiles}
+          onDeleteMessage={handleDeleteMessage}
+          onForwardMessage={(msg) => setForwardingMsg(msg)}
+          onPreviewImage={(msg) => setLightboxId(msg.id)}
+          onOpenMediaDrawer={() => setMediaDrawerOpen(true)}
+          onEditConversation={() => {
+            if (!activeConversation) return;
+            setEditingConv(activeConversation);
+            setConvModalOpen(true);
+          }}
+          onOpenFolder={handleOpenFolder}
+          onClearConversation={handleClearConversation}
+          onNotify={showToast}
+        />
+      </main>
+
+      {/* 对话文件库抽屉 */}
+      <MediaDrawer
+        open={mediaDrawerOpen}
+        conversationName={activeConversation?.name || ''}
+        messages={messages}
+        onClose={() => setMediaDrawerOpen(false)}
+        onPreviewImage={(msg) => setLightboxId(msg.id)}
+      />
+
+      {/* 弹窗集合 */}
+      <ConnectModal
+        open={connectOpen}
+        devices={devices}
+        currentDeviceId={authStatus.device?.id}
+        onClose={() => setConnectOpen(false)}
+        onNotify={showToast}
+        onDevicesChanged={loadBootstrap}
+      />
+
+      <ConversationModal
+        open={convModalOpen}
+        editing={editingConv}
+        categories={categories}
+        defaultCategoryId={selectedCategoryId}
+        onClose={() => setConvModalOpen(false)}
+        onSave={handleSaveConversation}
+      />
+
+      <CategoryModal
+        open={catModalOpen}
+        categories={categories}
+        onClose={() => setCatModalOpen(false)}
+        onCreate={async (name, color) => {
+          await api.createCategory(name, color);
+          showToast(`已添加分类「${name}」`);
+        }}
+        onDelete={async (id) => {
+          await api.deleteCategory(id);
+          if (selectedCategoryId === id) setSelectedCategoryId('all');
+          showToast('分类已删除');
+        }}
+      />
+
+      <ForwardModal
+        message={forwardingMsg}
+        conversations={conversations}
+        onClose={() => setForwardingMsg(null)}
+        onForward={handleForward}
+      />
+
+      <LightboxModal
+        images={imageMessages}
+        activeId={lightboxId}
+        onChange={setLightboxId}
+      />
+
+      {/* 轻量 Toast 提示 */}
+      {toast && (
+        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[60] px-4 py-2 rounded-full bg-slate-900/90 text-white text-xs font-medium shadow-lg backdrop-blur-xs pointer-events-none">
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;

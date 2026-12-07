@@ -1,0 +1,15 @@
+node_modules/
+web/node_modules/
+web/dist/
+data/
+release/
+*.log
+.DS_Store
+
+# Android Gradle 缓存与构建输出
+web/android/.gradle/
+web/android/build/
+web/android/app/build/
+web/android/local.properties
+web/android/captures/
+web/android/.idea/
