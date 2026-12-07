@@ -12,8 +12,8 @@
     "start": "node server/index.js",
     "electron": "electron .",
     "dev:electron": "npm run build:web && electron .",
-    "pack:linux": "npm run build:web && electron-builder --linux",
-    "pack:win": "npm run build:web && electron-builder --win",
+    "pack:linux": "npm run build:web && electron-builder --linux --publish never",
+    "pack:win": "npm run build:web && electron-builder --win --publish never",
     "test": "node --test server/test/api.test.js"
   },
   "build": {
