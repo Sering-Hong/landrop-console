@@ -11,6 +11,20 @@ import type {
 
 const TOKEN_KEY = 'landrop_device_token';
 const SERVER_URL_KEY = 'landrop_server_url';
+const SAVED_HOSTS_KEY = 'landrop_saved_hosts_v1';
+
+export interface SavedHost {
+  url: string;
+  hostName: string;
+  token: string;
+  lastConnectedAt: number;
+}
+
+export function normalizeServerUrl(url: string): string {
+  const clean = url.trim().replace(/\/+$/, '');
+  if (!clean) return '';
+  return /^https?:\/\//i.test(clean) ? clean : `http://${clean}`;
+}
 
 export function isNativeApp(): boolean {
   if (typeof window === 'undefined') return false;
@@ -24,17 +38,135 @@ export function isNativeApp(): boolean {
   );
 }
 
+export function getSavedHosts(): SavedHost[] {
+  try {
+    const raw = localStorage.getItem(SAVED_HOSTS_KEY);
+    if (raw) {
+      const list = JSON.parse(raw);
+      if (Array.isArray(list)) return list;
+    }
+  } catch (_) {}
+
+  // 自动迁移旧版单主机配置
+  const legacyUrl = normalizeServerUrl(localStorage.getItem(SERVER_URL_KEY) || '');
+  const legacyToken = localStorage.getItem(TOKEN_KEY) || '';
+  if (legacyUrl && legacyToken) {
+    const migrated: SavedHost[] = [
+      {
+        url: legacyUrl,
+        hostName: legacyUrl.replace(/^https?:\/\//, ''),
+        token: legacyToken,
+        lastConnectedAt: Date.now(),
+      },
+    ];
+    localStorage.setItem(SAVED_HOSTS_KEY, JSON.stringify(migrated));
+    return migrated;
+  }
+  return [];
+}
+
+function writeSavedHosts(hosts: SavedHost[]) {
+  localStorage.setItem(SAVED_HOSTS_KEY, JSON.stringify(hosts));
+}
+
+export function upsertSavedHost(entry: {
+  url: string;
+  hostName?: string;
+  token?: string;
+}) {
+  const normUrl = normalizeServerUrl(entry.url);
+  if (!normUrl) return;
+  const hosts = getSavedHosts();
+  const idx = hosts.findIndex((h) => h.url === normUrl);
+  const now = Date.now();
+  if (idx >= 0) {
+    hosts[idx] = {
+      ...hosts[idx],
+      hostName: entry.hostName || hosts[idx].hostName,
+      token: entry.token !== undefined ? entry.token : hosts[idx].token,
+      lastConnectedAt: now,
+    };
+  } else {
+    hosts.unshift({
+      url: normUrl,
+      hostName: entry.hostName || normUrl.replace(/^https?:\/\//, ''),
+      token: entry.token || '',
+      lastConnectedAt: now,
+    });
+  }
+  hosts.sort((a, b) => b.lastConnectedAt - a.lastConnectedAt);
+  writeSavedHosts(hosts);
+}
+
+export function removeSavedHost(url: string) {
+  const normUrl = normalizeServerUrl(url);
+  const next = getSavedHosts().filter((h) => h.url !== normUrl);
+  writeSavedHosts(next);
+  if (getServerBaseUrl() === normUrl) {
+    if (next.length > 0) {
+      switchActiveHost(next[0].url);
+    } else {
+      localStorage.removeItem(SERVER_URL_KEY);
+      localStorage.removeItem(TOKEN_KEY);
+    }
+  }
+}
+
+export function switchActiveHost(url: string) {
+  const normUrl = normalizeServerUrl(url);
+  if (!normUrl) return;
+  const host = getSavedHosts().find((h) => h.url === normUrl);
+  localStorage.setItem(SERVER_URL_KEY, normUrl);
+  if (host?.token) {
+    localStorage.setItem(TOKEN_KEY, host.token);
+  } else {
+    localStorage.removeItem(TOKEN_KEY);
+  }
+}
+
+export async function probeHost(
+  url: string,
+  timeoutMs = 1800
+): Promise<{ hostName: string; authMode: string; port: number } | null> {
+  const normUrl = normalizeServerUrl(url);
+  if (!normUrl) return null;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${normUrl}/api/ping`, {
+      signal: controller.signal,
+      cache: 'no-store',
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data?.app === 'landrop-console') {
+      return {
+        hostName: data.hostName || normUrl,
+        authMode: data.authMode || 'trusted',
+        port: data.port || 17890,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export function getServerBaseUrl(): string {
-  const saved = (localStorage.getItem(SERVER_URL_KEY) || '').trim().replace(/\/+$/, '');
-  if (saved) return saved;
-  return '';
+  return normalizeServerUrl(localStorage.getItem(SERVER_URL_KEY) || '');
 }
 
 export function setServerBaseUrl(url: string) {
-  const clean = url.trim().replace(/\/+$/, '');
-  if (clean) {
-    const normalized = /^https?:\/\//i.test(clean) ? clean : `http://${clean}`;
-    localStorage.setItem(SERVER_URL_KEY, normalized);
+  const norm = normalizeServerUrl(url);
+  if (norm) {
+    localStorage.setItem(SERVER_URL_KEY, norm);
+    // 若该主机已保存过 token，自动恢复它的 token，避免与另一台电脑冲突
+    const saved = getSavedHosts().find((h) => h.url === norm);
+    if (saved?.token) {
+      localStorage.setItem(TOKEN_KEY, saved.token);
+    }
   } else {
     localStorage.removeItem(SERVER_URL_KEY);
   }
@@ -59,14 +191,31 @@ export function buildWsUrl(): string {
 }
 
 export function getDeviceToken(): string {
+  const currentUrl = getServerBaseUrl();
+  if (currentUrl) {
+    const saved = getSavedHosts().find((h) => h.url === currentUrl);
+    if (saved?.token) return saved.token;
+  }
   return localStorage.getItem(TOKEN_KEY) || '';
 }
 
-export function setDeviceToken(token: string) {
+export function setDeviceToken(token: string, hostName?: string) {
+  const currentUrl = getServerBaseUrl();
   if (token) {
     localStorage.setItem(TOKEN_KEY, token);
+    if (currentUrl) {
+      upsertSavedHost({ url: currentUrl, token, hostName });
+    }
   } else {
     localStorage.removeItem(TOKEN_KEY);
+    if (currentUrl) {
+      const hosts = getSavedHosts();
+      const idx = hosts.findIndex((h) => h.url === currentUrl);
+      if (idx >= 0) {
+        hosts[idx].token = '';
+        writeSavedHosts(hosts);
+      }
+    }
   }
 }
 

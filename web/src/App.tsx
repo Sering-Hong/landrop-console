@@ -2,9 +2,13 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   api,
   buildWsUrl,
+  getSavedHosts,
   getServerBaseUrl,
   isNativeApp,
+  probeHost,
   setDeviceToken,
+  switchActiveHost,
+  upsertSavedHost,
 } from './api';
 import { ChatArea } from './components/ChatArea';
 import { MediaDrawer } from './components/MediaDrawer';
@@ -84,10 +88,62 @@ export function App() {
     toastTimer.current = window.setTimeout(() => setToast(null), 2600);
   }, []);
 
-  // 1. 检查认证与设备状态
+  // 1. 检查认证与设备状态（支持多台电脑自动故障切换，且断网不清空已存 token）
   const checkAuth = useCallback(async () => {
     setAuthLoading(true);
-    if (isNativeApp() && !getServerBaseUrl()) {
+    const native = isNativeApp();
+
+    if (native) {
+      if (sessionStorage.getItem('landrop_open_picker') === '1') {
+        sessionStorage.removeItem('landrop_open_picker');
+        setAuthStatus({
+          authenticated: false,
+          isHost: false,
+          authMode: 'trusted',
+          hostName: 'LanDrop 主机',
+        });
+        setAuthLoading(false);
+        return;
+      }
+      const currentUrl = getServerBaseUrl();
+      const savedList = getSavedHosts();
+      const candidateUrls = [
+        ...(currentUrl ? [currentUrl] : []),
+        ...savedList.map((h) => h.url).filter((u) => u !== currentUrl),
+      ];
+
+      if (candidateUrls.length === 0) {
+        setAuthStatus({
+          authenticated: false,
+          isHost: false,
+          authMode: 'trusted',
+          hostName: 'LanDrop 主机',
+        });
+        setAuthLoading(false);
+        return;
+      }
+
+      // 依次探测当前电脑及其他已保存的电脑（例如 Windows 关机时自动切到在线的 Linux）
+      for (const url of candidateUrls) {
+        const alive = await probeHost(url, 1800);
+        if (!alive) continue;
+        switchActiveHost(url);
+        try {
+          const status = await api.getAuthStatus();
+          if (status.authenticated) {
+            if (status.token) {
+              setDeviceToken(status.token, status.hostName || alive.hostName);
+            } else {
+              upsertSavedHost({ url, hostName: status.hostName || alive.hostName });
+            }
+            setAuthStatus(status);
+            setAuthLoading(false);
+            return;
+          }
+        } catch (_) {}
+      }
+
+      // 所有已记住的电脑都离线或需重新验证：展示主机选择/扫码页（保留已存记录）
       setAuthStatus({
         authenticated: false,
         isHost: false,
@@ -97,10 +153,11 @@ export function App() {
       setAuthLoading(false);
       return;
     }
+
     try {
       const status = await api.getAuthStatus();
       if (status.token) {
-        setDeviceToken(status.token);
+        setDeviceToken(status.token, status.hostName);
       }
       setAuthStatus(status);
     } catch (err: any) {

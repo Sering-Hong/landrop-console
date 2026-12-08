@@ -12,6 +12,12 @@ test('LanDrop 后端核心流程与安全防护集成测试', async () => {
   const baseUrl = `http://127.0.0.1:${info.port}`;
 
   try {
+    // 0. 公开探活接口检查
+    const pingRes = await fetch(`${baseUrl}/api/ping`);
+    assert.equal(pingRes.status, 200);
+    const pingData = await pingRes.json();
+    assert.equal(pingData.app, 'landrop-console');
+
     // 1. 安全检查：拦截公网恶意 Origin 跨站请求
     const evilRes = await fetch(`${baseUrl}/api/auth/status`, {
       headers: { Origin: 'https://evil.example.com' },

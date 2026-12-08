@@ -17,7 +17,14 @@ import {
   Wifi,
   X,
 } from 'lucide-react';
-import { api, getFileUrl, isNativeApp, setDeviceToken, setServerBaseUrl } from '../api';
+import {
+  api,
+  getFileUrl,
+  getSavedHosts,
+  getServerBaseUrl,
+  isNativeApp,
+  switchActiveHost,
+} from '../api';
 import type {
   Category,
   Conversation,
@@ -307,16 +314,46 @@ export const ConnectModal: React.FC<ConnectModalProps> = ({
               </div>
 
               {isNativeApp() && (
-                <button
-                  onClick={() => {
-                    setServerBaseUrl('');
-                    setDeviceToken('');
-                    window.location.reload();
-                  }}
-                  className="w-full py-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-600 cursor-pointer"
-                >
-                  切换连接的电脑主机地址
-                </button>
+                <div className="space-y-2 pt-1 border-t border-slate-100">
+                  {getSavedHosts().length > 1 && (
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-semibold text-slate-500">
+                        一键切换已记住的其他电脑（免重新登录）
+                      </div>
+                      {getSavedHosts()
+                        .filter((h) => h.url !== getServerBaseUrl())
+                        .map((h) => (
+                          <button
+                            key={h.url}
+                            onClick={() => {
+                              switchActiveHost(h.url);
+                              window.location.reload();
+                            }}
+                            className="w-full px-3 py-2.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-medium flex items-center justify-between cursor-pointer"
+                          >
+                            <span className="truncate flex items-center gap-1.5">
+                              <Laptop className="w-3.5 h-3.5 shrink-0" />
+                              切换到：{h.hostName}
+                            </span>
+                            <span className="text-[10px] font-mono text-emerald-600 shrink-0">
+                              {h.url.replace(/^https?:\/\//, '')}
+                            </span>
+                          </button>
+                        ))}
+                    </div>
+                  )}
+
+                  <button
+                    onClick={() => {
+                      // 仅打开主机选择/扫码页，绝不清空已保存的多台电脑 token
+                      sessionStorage.setItem('landrop_open_picker', '1');
+                      window.location.reload();
+                    }}
+                    className="w-full py-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-600 cursor-pointer"
+                  >
+                    扫码连接新电脑 / 管理我的电脑列表
+                  </button>
+                </div>
               )}
             </div>
           )}

@@ -292,7 +292,17 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
     return next();
   }
 
-  // ---------- 公开接口（配对与状态检查） ----------
+  // ---------- 公开接口（探活、配对与状态检查） ----------
+  app.get('/api/ping', (_req, res) => {
+    const settings = db.getSettings();
+    res.json({
+      app: 'landrop-console',
+      hostName: settings.hostName,
+      authMode: settings.authMode,
+      port: actualPort,
+    });
+  });
+
   app.get('/api/auth/status', (req, res) => {
     const settings = db.getSettings();
     const device = resolveDevice(req);
