@@ -219,7 +219,11 @@ export function setDeviceToken(token: string, hostName?: string) {
   }
 }
 
-async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
+async function request<T>(
+  url: string,
+  options: RequestInit = {},
+  timeoutMs = 8000
+): Promise<T> {
   const token = getDeviceToken();
   const headers = new Headers(options.headers || {});
   if (token) {
@@ -229,7 +233,25 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(buildApiUrl(url), { ...options, headers });
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
+  let res: Response;
+  try {
+    res = await fetch(buildApiUrl(url), {
+      ...options,
+      headers,
+      signal: controller.signal,
+    });
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      throw new Error('请求超时，请检查手机与电脑的 Wi-Fi 连接');
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+  }
+
   const issuedToken = res.headers.get('X-Issued-Device-Token');
   if (issuedToken) {
     setDeviceToken(issuedToken);
@@ -359,11 +381,15 @@ export const api = {
       { method: 'POST' }
     ),
 
-  getMessages: (conversationId: string, params?: { type?: string; q?: string; limit?: number }) => {
+  getMessages: (
+    conversationId: string,
+    params?: { type?: string; q?: string; limit?: number; before?: number }
+  ) => {
     const sp = new URLSearchParams();
     if (params?.type) sp.set('type', params.type);
     if (params?.q) sp.set('q', params.q);
     if (params?.limit) sp.set('limit', String(params.limit));
+    if (params?.before) sp.set('before', String(params.before));
     const qs = sp.toString();
     return request<{ messages: Message[] }>(
       `/api/conversations/${conversationId}/messages${qs ? `?${qs}` : ''}`

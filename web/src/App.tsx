@@ -39,6 +39,8 @@ export function App() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
+  const [hasMoreMessages, setHasMoreMessages] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>('all');
   const [unreadCounts, setUnreadCounts] = useState<Record<string, number>>({});
   const [canOpenFolder, setCanOpenFolder] = useState(false);
@@ -177,19 +179,24 @@ export function App() {
     checkAuth();
   }, [checkAuth]);
 
-  // 2. 加载核心数据
+  // 2. 加载核心数据（首屏不生成二维码，大幅提速）
   const loadBootstrap = useCallback(async () => {
     try {
-      const [catRes, convRes, devRes, infoRes] = await Promise.all([
+      const [catRes, convRes, devRes] = await Promise.all([
         api.getCategories(),
         api.getConversations(),
         api.getDevices(),
-        api.getServerInfo(),
       ]);
       setCategories(catRes.categories);
       setConversations(convRes.conversations);
       setDevices(devRes.devices);
-      setCanOpenFolder(infoRes.canOpenFolder);
+
+      if (authStatus?.isHost) {
+        api
+          .getServerInfo()
+          .then((info) => setCanOpenFolder(info.canOpenFolder))
+          .catch(() => {});
+      }
 
       if (!activeConvIdRef.current && convRes.conversations.length > 0) {
         setActiveConvId(convRes.conversations[0].id);
@@ -200,7 +207,7 @@ export function App() {
         checkAuth();
       }
     }
-  }, [checkAuth]);
+  }, [authStatus?.isHost, checkAuth]);
 
   useEffect(() => {
     if (authStatus?.authenticated) {
@@ -208,15 +215,43 @@ export function App() {
     }
   }, [authStatus?.authenticated, loadBootstrap]);
 
-  // 3. 加载当前对话消息
+  // 3. 加载当前对话最新 40 条消息（避免一次性解码大量原图撑爆手机内存）
+  const PAGE_SIZE = 40;
   const loadMessages = useCallback(async (convId: string) => {
     try {
-      const res = await api.getMessages(convId, { limit: 300 });
+      const res = await api.getMessages(convId, { limit: PAGE_SIZE });
       setMessages(res.messages);
+      setHasMoreMessages(res.messages.length >= PAGE_SIZE);
     } catch (err: any) {
       showToast(err.message || '加载消息失败');
     }
   }, [showToast]);
+
+  const handleLoadMore = useCallback(async () => {
+    if (!activeConvId || loadingMore || messages.length === 0) return;
+    setLoadingMore(true);
+    try {
+      const oldest = messages[0].created_at;
+      const res = await api.getMessages(activeConvId, {
+        limit: PAGE_SIZE,
+        before: oldest,
+      });
+      if (res.messages.length === 0) {
+        setHasMoreMessages(false);
+      } else {
+        setMessages((prev) => {
+          const seen = new Set(prev.map((m) => m.id));
+          const older = res.messages.filter((m) => !seen.has(m.id));
+          return [...older, ...prev];
+        });
+        setHasMoreMessages(res.messages.length >= PAGE_SIZE);
+      }
+    } catch (err: any) {
+      showToast(err.message || '加载更早消息失败');
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [activeConvId, loadingMore, messages, showToast]);
 
   useEffect(() => {
     if (authStatus?.authenticated && activeConvId) {
@@ -304,13 +339,34 @@ export function App() {
 
     connect();
 
+    // 手机从后台切回前台时，立刻刷新可能僵死的 WebSocket 并同步最新消息
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && !disposed) {
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+          if (reconnectTimer) window.clearTimeout(reconnectTimer);
+          connect();
+        } else {
+          try {
+            ws.send(JSON.stringify({ type: 'ping' }));
+          } catch {
+            ws.close();
+          }
+        }
+        if (activeConvIdRef.current) {
+          loadMessages(activeConvIdRef.current);
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
     return () => {
       disposed = true;
+      document.removeEventListener('visibilitychange', onVisibility);
       if (pingTimer) window.clearInterval(pingTimer);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       ws?.close();
     };
-  }, [authStatus?.authenticated, checkAuth]);
+  }, [authStatus?.authenticated, checkAuth, loadMessages]);
 
   // 5. 全局搜索防抖
   useEffect(() => {
@@ -417,10 +473,18 @@ export function App() {
     }
   };
 
-  const handleDeleteMessage = async (msg: Message) => {
+  const handleDeleteMessage = useCallback(async (msg: Message) => {
     await api.deleteMessage(msg.id);
     setMessages((prev) => prev.filter((m) => m.id !== msg.id));
-  };
+  }, []);
+
+  const handleOpenForward = useCallback((msg: Message) => {
+    setForwardingMsg(msg);
+  }, []);
+
+  const handleOpenPreview = useCallback((msg: Message) => {
+    setLightboxId(msg.id);
+  }, []);
 
   const handleForward = async (targetConvId: string) => {
     if (!forwardingMsg) return;
@@ -516,15 +580,18 @@ export function App() {
         <ChatArea
           conversation={activeConversation}
           messages={messages}
+          hasMoreMessages={hasMoreMessages}
+          loadingMore={loadingMore}
           currentDevice={authStatus.device}
           canOpenFolder={canOpenFolder}
           uploading={uploading}
           onBackMobile={() => setMobileShowChat(false)}
+          onLoadMore={handleLoadMore}
           onSendText={handleSendText}
           onUploadFiles={handleUploadFiles}
           onDeleteMessage={handleDeleteMessage}
-          onForwardMessage={(msg) => setForwardingMsg(msg)}
-          onPreviewImage={(msg) => setLightboxId(msg.id)}
+          onForwardMessage={handleOpenForward}
+          onPreviewImage={handleOpenPreview}
           onOpenMediaDrawer={() => setMediaDrawerOpen(true)}
           onEditConversation={() => {
             if (!activeConversation) return;

@@ -31,7 +31,7 @@ export const MediaDrawer: React.FC<Props> = ({
   if (!open) return null;
 
   return (
-    <div className="fixed inset-0 z-40 flex justify-end bg-slate-900/25 backdrop-blur-[1px]" onClick={onClose}>
+    <div className="fixed inset-0 z-40 flex justify-end bg-slate-900/35" onClick={onClose}>
       <div
         className="w-full max-w-sm h-full bg-white shadow-2xl border-l border-slate-200 flex flex-col"
         onClick={(e) => e.stopPropagation()}

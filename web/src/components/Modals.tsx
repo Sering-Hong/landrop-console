@@ -128,7 +128,7 @@ export const ConnectModal: React.FC<ConnectModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[2px] flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-slate-900/45 flex items-center justify-center p-4"
       onClick={onClose}
     >
       <div
@@ -537,7 +537,7 @@ export const ConversationModal: React.FC<ConversationModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[2px] flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-slate-900/45 flex items-center justify-center p-4"
       onClick={onClose}
     >
       <form
@@ -691,7 +691,7 @@ export const CategoryModal: React.FC<CategoryModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[2px] flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-slate-900/45 flex items-center justify-center p-4"
       onClick={onClose}
     >
       <div
@@ -793,7 +793,7 @@ export const ForwardModal: React.FC<ForwardModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-[2px] flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 bg-slate-900/45 flex items-center justify-center p-4"
       onClick={onClose}
     >
       <div

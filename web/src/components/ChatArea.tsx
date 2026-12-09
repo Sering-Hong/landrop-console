@@ -32,10 +32,13 @@ import { copyToClipboard, formatFileSize, formatShortTime } from '../utils';
 interface Props {
   conversation: Conversation | null;
   messages: Message[];
+  hasMoreMessages: boolean;
+  loadingMore: boolean;
   currentDevice?: DeviceInfo;
   canOpenFolder: boolean;
   uploading: { percent: number; speed: number; count: number } | null;
   onBackMobile: () => void;
+  onLoadMore: () => void;
   onSendText: (text: string) => Promise<void>;
   onUploadFiles: (files: File[], caption: string) => Promise<void>;
   onDeleteMessage: (msg: Message) => void;
@@ -75,10 +78,9 @@ function DeviceBadgeIcon({ type }: { type?: string }) {
 }
 
 function renderTextWithLinks(text: string) {
-  const urlRegex = /(https?:\/\/[^\s]+)/g;
-  const parts = text.split(urlRegex);
+  const parts = text.split(/(https?:\/\/[^\s]+)/g);
   return parts.map((part, idx) => {
-    if (urlRegex.test(part)) {
+    if (/^https?:\/\//i.test(part)) {
       return (
         <a
           key={idx}
@@ -95,13 +97,239 @@ function renderTextWithLinks(text: string) {
   });
 }
 
+interface MessageItemProps {
+  msg: Message;
+  isMine: boolean;
+  showTimeDivider: boolean;
+  copied: boolean;
+  onCopyText: (msg: Message) => void;
+  onForward: (msg: Message) => void;
+  onDelete: (msg: Message) => void;
+  onPreviewImage: (msg: Message) => void;
+}
+
+const MessageItem = React.memo<MessageItemProps>(
+  ({
+    msg,
+    isMine,
+    showTimeDivider,
+    copied,
+    onCopyText,
+    onForward,
+    onDelete,
+    onPreviewImage,
+  }) => {
+    return (
+      <div>
+        {showTimeDivider && (
+          <div className="flex justify-center my-3">
+            <span className="text-[11px] text-slate-400 bg-slate-200/60 px-2.5 py-0.5 rounded-full">
+              {formatShortTime(msg.created_at)}
+            </span>
+          </div>
+        )}
+
+        <div className={`group flex flex-col ${isMine ? 'items-end' : 'items-start'}`}>
+          <div
+            className={`flex items-center gap-1.5 text-[11px] text-slate-400 mb-1 px-1 ${
+              isMine ? 'flex-row-reverse' : ''
+            }`}
+          >
+            <DeviceBadgeIcon type={msg.sender_type} />
+            <span>{msg.sender_name}</span>
+          </div>
+
+          <div
+            className={`flex flex-col gap-1 max-w-[92%] sm:max-w-[78%] ${
+              isMine ? 'items-end' : 'items-start'
+            }`}
+          >
+            <div
+              className={`max-w-full rounded-2xl shadow-xs overflow-hidden ${
+                msg.type === 'text'
+                  ? isMine
+                    ? 'bg-[#d9f7e6] text-slate-900 rounded-tr-sm border border-emerald-200/80 px-3.5 py-2.5'
+                    : 'bg-white text-slate-800 rounded-tl-sm border border-slate-200/80 px-3.5 py-2.5'
+                  : 'bg-white border border-slate-200/80'
+              }`}
+            >
+              {msg.type === 'text' && (
+                <div className="text-sm leading-relaxed whitespace-pre-wrap break-words">
+                  {renderTextWithLinks(msg.content)}
+                </div>
+              )}
+
+              {msg.type === 'image' && (
+                <div className="w-[min(78vw,320px)]">
+                  <img
+                    src={getFileUrl(msg.id)}
+                    alt={msg.file_name || '图片'}
+                    loading="lazy"
+                    decoding="async"
+                    onClick={() => onPreviewImage(msg)}
+                    className="w-full max-h-64 object-cover cursor-zoom-in bg-slate-100"
+                  />
+                  <div className="px-3 py-2 flex items-center justify-between gap-2 bg-white">
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-slate-700 truncate">
+                        {msg.file_name}
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        原图 · {formatFileSize(msg.file_size)}
+                      </div>
+                    </div>
+                    <a
+                      href={getFileUrl(msg.id, true)}
+                      download={msg.file_name || undefined}
+                      className="p-2 rounded-xl bg-slate-100 hover:bg-emerald-50 text-slate-600 hover:text-emerald-600 shrink-0"
+                      title="下载原图"
+                    >
+                      <Download className="w-4 h-4" />
+                    </a>
+                  </div>
+                  {msg.content && (
+                    <div className="px-3 pb-2.5 text-xs text-slate-600 border-t border-slate-100 pt-2 whitespace-pre-wrap break-words">
+                      {msg.content}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {msg.type === 'video' && (
+                <div className="w-[min(80vw,360px)]">
+                  <video
+                    src={getFileUrl(msg.id)}
+                    controls
+                    preload="none"
+                    className="w-full max-h-64 bg-black"
+                  />
+                  <div className="px-3 py-2 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-slate-700 truncate">
+                        {msg.file_name}
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        视频 · {formatFileSize(msg.file_size)}
+                      </div>
+                    </div>
+                    <a
+                      href={getFileUrl(msg.id, true)}
+                      download={msg.file_name || undefined}
+                      className="p-2 rounded-xl bg-slate-100 hover:bg-emerald-50 text-slate-600 hover:text-emerald-600 shrink-0"
+                      title="下载视频"
+                    >
+                      <Download className="w-4 h-4" />
+                    </a>
+                  </div>
+                </div>
+              )}
+
+              {msg.type === 'audio' && (
+                <div className="p-3 w-[min(78vw,300px)]">
+                  <div className="flex items-center justify-between gap-2 mb-2">
+                    <div className="text-xs font-medium text-slate-700 truncate">
+                      {msg.file_name}
+                    </div>
+                    <a
+                      href={getFileUrl(msg.id, true)}
+                      download={msg.file_name || undefined}
+                      className="p-1 text-slate-400 hover:text-emerald-600 shrink-0"
+                    >
+                      <Download className="w-4 h-4" />
+                    </a>
+                  </div>
+                  <audio src={getFileUrl(msg.id)} controls preload="none" className="w-full h-9" />
+                </div>
+              )}
+
+              {msg.type === 'file' && (
+                <div className="p-3 w-[min(78vw,300px)]">
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-10 h-10 rounded-xl bg-slate-50 border border-slate-200/70 flex items-center justify-center shrink-0">
+                      {getFileIcon(msg.file_name)}
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <div className="text-xs sm:text-sm font-medium text-slate-800 truncate">
+                        {msg.file_name}
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-0.5">
+                        {formatFileSize(msg.file_size)}
+                      </div>
+                    </div>
+                    <a
+                      href={getFileUrl(msg.id, true)}
+                      download={msg.file_name || undefined}
+                      className="px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-medium flex items-center gap-1 shrink-0"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      保存
+                    </a>
+                  </div>
+                  {msg.content && (
+                    <div className="mt-2 pt-2 border-t border-slate-100 text-xs text-slate-600 whitespace-pre-wrap break-words">
+                      {msg.content}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1 text-[11px] text-slate-400 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 px-0.5">
+              {msg.type === 'text' && (
+                <button
+                  onClick={() => onCopyText(msg)}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/80 hover:bg-white active:bg-slate-100 border border-slate-200/70 text-slate-600 hover:text-emerald-600 cursor-pointer"
+                >
+                  {copied ? (
+                    <Check className="w-3 h-3 text-emerald-600" />
+                  ) : (
+                    <Copy className="w-3 h-3" />
+                  )}
+                  <span>{copied ? '已复制' : '复制'}</span>
+                </button>
+              )}
+              {msg.type !== 'text' && (
+                <a
+                  href={getFileUrl(msg.id, true)}
+                  download={msg.file_name || undefined}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/80 hover:bg-white active:bg-slate-100 border border-slate-200/70 text-slate-600 hover:text-emerald-600"
+                >
+                  <Download className="w-3 h-3" />
+                  <span>下载</span>
+                </a>
+              )}
+              <button
+                onClick={() => onForward(msg)}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/80 hover:bg-white active:bg-slate-100 border border-slate-200/70 text-slate-600 hover:text-blue-600 cursor-pointer"
+              >
+                <Forward className="w-3 h-3" />
+                <span>转发</span>
+              </button>
+              <button
+                onClick={() => onDelete(msg)}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/80 hover:bg-rose-50 active:bg-rose-100 border border-slate-200/70 text-slate-400 hover:text-rose-600 cursor-pointer"
+              >
+                <Trash2 className="w-3 h-3" />
+                <span>删除</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+);
+
 export const ChatArea: React.FC<Props> = ({
   conversation,
   messages,
+  hasMoreMessages,
+  loadingMore,
   currentDevice,
   canOpenFolder,
   uploading,
   onBackMobile,
+  onLoadMore,
   onSendText,
   onUploadFiles,
   onDeleteMessage,
@@ -127,10 +355,23 @@ export const ChatArea: React.FC<Props> = ({
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const dragCounter = useRef(0);
 
-  // 自动滚动到底部
+  const prevLastMsgId = useRef<string | null>(null);
+  const prevConvId = useRef<string | null>(null);
+
+  // 仅在切换对话或底部新增消息时滚动到底部（翻看历史记录加载更早消息时不强制拉回底部）
   useEffect(() => {
-    listEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, conversation?.id]);
+    const lastId = messages.length > 0 ? messages[messages.length - 1].id : null;
+    if (conversation?.id !== prevConvId.current) {
+      prevConvId.current = conversation?.id || null;
+      prevLastMsgId.current = lastId;
+      listEndRef.current?.scrollIntoView({ behavior: 'auto' });
+      return;
+    }
+    if (lastId && lastId !== prevLastMsgId.current) {
+      prevLastMsgId.current = lastId;
+      listEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [messages, conversation?.id]);
 
   // 输入框随内容自动增高（移动端单行起步更省空间）
   useEffect(() => {
@@ -379,6 +620,17 @@ export const ChatArea: React.FC<Props> = ({
         onScroll={handleListScroll}
         className="flex-1 overflow-y-auto overflow-x-hidden px-3 sm:px-6 py-4 space-y-4"
       >
+        {hasMoreMessages && messages.length > 0 && (
+          <div className="flex justify-center pb-1">
+            <button
+              onClick={onLoadMore}
+              disabled={loadingMore}
+              className="px-3.5 py-1.5 rounded-full bg-white border border-slate-200 text-xs text-slate-600 hover:text-emerald-600 disabled:opacity-50 cursor-pointer"
+            >
+              {loadingMore ? '正在加载...' : '加载更早的消息'}
+            </button>
+          </div>
+        )}
         {messages.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center py-16">
             <div className="w-16 h-16 rounded-3xl bg-white shadow-xs border border-slate-200/70 flex items-center justify-center text-3xl mb-4">
@@ -393,224 +645,25 @@ export const ChatArea: React.FC<Props> = ({
           </div>
         ) : (
           messages.map((msg, idx) => {
-            const isMine =
-              currentDevice && msg.sender_device_id === currentDevice.id;
+            const isMine = Boolean(
+              currentDevice && msg.sender_device_id === currentDevice.id
+            );
             const prev = messages[idx - 1];
             const showTimeDivider =
               !prev || msg.created_at - prev.created_at > 5 * 60 * 1000;
 
             return (
-              <div key={msg.id}>
-                {showTimeDivider && (
-                  <div className="flex justify-center my-3">
-                    <span className="text-[11px] text-slate-400 bg-slate-200/60 px-2.5 py-0.5 rounded-full">
-                      {formatShortTime(msg.created_at)}
-                    </span>
-                  </div>
-                )}
-
-                <div
-                  className={`group flex flex-col ${
-                    isMine ? 'items-end' : 'items-start'
-                  }`}
-                >
-                  {/* 发送设备标识 */}
-                  <div
-                    className={`flex items-center gap-1.5 text-[11px] text-slate-400 mb-1 px-1 ${
-                      isMine ? 'flex-row-reverse' : ''
-                    }`}
-                  >
-                    <DeviceBadgeIcon type={msg.sender_type} />
-                    <span>{msg.sender_name}</span>
-                  </div>
-
-                  <div
-                    className={`flex flex-col gap-1 max-w-[92%] sm:max-w-[78%] ${
-                      isMine ? 'items-end' : 'items-start'
-                    }`}
-                  >
-                    {/* 消息主体 */}
-                    <div
-                      className={`max-w-full rounded-2xl shadow-xs overflow-hidden ${
-                        msg.type === 'text'
-                          ? isMine
-                            ? 'bg-[#d9f7e6] text-slate-900 rounded-tr-sm border border-emerald-200/80 px-3.5 py-2.5'
-                            : 'bg-white text-slate-800 rounded-tl-sm border border-slate-200/80 px-3.5 py-2.5'
-                          : 'bg-white border border-slate-200/80'
-                      }`}
-                    >
-                      {/* 1. 纯文本 */}
-                      {msg.type === 'text' && (
-                        <div className="text-sm leading-relaxed whitespace-pre-wrap break-words">
-                          {renderTextWithLinks(msg.content)}
-                        </div>
-                      )}
-
-                      {/* 2. 图片（原图） */}
-                      {msg.type === 'image' && (
-                        <div className="w-[min(78vw,320px)]">
-                          <img
-                            src={getFileUrl(msg.id)}
-                            alt={msg.file_name || '图片'}
-                            loading="lazy"
-                            onClick={() => onPreviewImage(msg)}
-                            className="w-full max-h-72 object-cover cursor-zoom-in bg-slate-100 hover:opacity-95 transition"
-                          />
-                          <div className="px-3 py-2 flex items-center justify-between gap-2 bg-white">
-                            <div className="min-w-0">
-                              <div className="text-xs font-medium text-slate-700 truncate">
-                                {msg.file_name}
-                              </div>
-                              <div className="text-[11px] text-slate-400">
-                                原图 · {formatFileSize(msg.file_size)}
-                              </div>
-                            </div>
-                            <a
-                              href={getFileUrl(msg.id, true)}
-                              download={msg.file_name || undefined}
-                              className="p-2 rounded-xl bg-slate-100 hover:bg-emerald-50 text-slate-600 hover:text-emerald-600 transition shrink-0"
-                              title="下载原图"
-                            >
-                              <Download className="w-4 h-4" />
-                            </a>
-                          </div>
-                          {msg.content && (
-                            <div className="px-3 pb-2.5 text-xs text-slate-600 border-t border-slate-100 pt-2 whitespace-pre-wrap break-words">
-                              {msg.content}
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      {/* 3. 视频 */}
-                      {msg.type === 'video' && (
-                        <div className="w-[min(80vw,360px)]">
-                          <video
-                            src={getFileUrl(msg.id)}
-                            controls
-                            preload="metadata"
-                            className="w-full max-h-64 bg-black"
-                          />
-                          <div className="px-3 py-2 flex items-center justify-between gap-2">
-                            <div className="min-w-0">
-                              <div className="text-xs font-medium text-slate-700 truncate">
-                                {msg.file_name}
-                              </div>
-                              <div className="text-[11px] text-slate-400">
-                                视频 · {formatFileSize(msg.file_size)}
-                              </div>
-                            </div>
-                            <a
-                              href={getFileUrl(msg.id, true)}
-                              download={msg.file_name || undefined}
-                              className="p-2 rounded-xl bg-slate-100 hover:bg-emerald-50 text-slate-600 hover:text-emerald-600 transition shrink-0"
-                              title="下载视频"
-                            >
-                              <Download className="w-4 h-4" />
-                            </a>
-                          </div>
-                        </div>
-                      )}
-
-                      {/* 4. 音频 */}
-                      {msg.type === 'audio' && (
-                        <div className="p-3 w-[min(78vw,300px)]">
-                          <div className="flex items-center justify-between gap-2 mb-2">
-                            <div className="text-xs font-medium text-slate-700 truncate">
-                              {msg.file_name}
-                            </div>
-                            <a
-                              href={getFileUrl(msg.id, true)}
-                              download={msg.file_name || undefined}
-                              className="p-1 text-slate-400 hover:text-emerald-600 shrink-0"
-                            >
-                              <Download className="w-4 h-4" />
-                            </a>
-                          </div>
-                          <audio
-                            src={getFileUrl(msg.id)}
-                            controls
-                            className="w-full h-9"
-                          />
-                        </div>
-                      )}
-
-                      {/* 5. 通用文件卡片 */}
-                      {msg.type === 'file' && (
-                        <div className="p-3 w-[min(78vw,300px)]">
-                          <div className="flex items-center gap-2.5">
-                            <div className="w-10 h-10 rounded-xl bg-slate-50 border border-slate-200/70 flex items-center justify-center shrink-0">
-                              {getFileIcon(msg.file_name)}
-                            </div>
-                            <div className="flex-1 min-w-0">
-                              <div className="text-xs sm:text-sm font-medium text-slate-800 truncate">
-                                {msg.file_name}
-                              </div>
-                              <div className="text-[11px] text-slate-400 mt-0.5">
-                                {formatFileSize(msg.file_size)}
-                              </div>
-                            </div>
-                            <a
-                              href={getFileUrl(msg.id, true)}
-                              download={msg.file_name || undefined}
-                              className="px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-medium flex items-center gap-1 transition shrink-0"
-                            >
-                              <Download className="w-3.5 h-3.5" />
-                              保存
-                            </a>
-                          </div>
-                          {msg.content && (
-                            <div className="mt-2 pt-2 border-t border-slate-100 text-xs text-slate-600 whitespace-pre-wrap break-words">
-                              {msg.content}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* 快捷操作条放在气泡下方，彻底避免移动端横向挤出屏幕 */}
-                    <div className="flex items-center gap-1 text-[11px] text-slate-400 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition px-0.5">
-                      {msg.type === 'text' && (
-                        <button
-                          onClick={() => handleCopyText(msg)}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/80 hover:bg-white active:bg-slate-100 border border-slate-200/70 text-slate-600 hover:text-emerald-600 cursor-pointer"
-                        >
-                          {copiedId === msg.id ? (
-                            <Check className="w-3 h-3 text-emerald-600" />
-                          ) : (
-                            <Copy className="w-3 h-3" />
-                          )}
-                          <span>{copiedId === msg.id ? '已复制' : '复制'}</span>
-                        </button>
-                      )}
-                      {msg.type !== 'text' && (
-                        <a
-                          href={getFileUrl(msg.id, true)}
-                          download={msg.file_name || undefined}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/80 hover:bg-white active:bg-slate-100 border border-slate-200/70 text-slate-600 hover:text-emerald-600"
-                        >
-                          <Download className="w-3 h-3" />
-                          <span>下载</span>
-                        </a>
-                      )}
-                      <button
-                        onClick={() => onForwardMessage(msg)}
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/80 hover:bg-white active:bg-slate-100 border border-slate-200/70 text-slate-600 hover:text-blue-600 cursor-pointer"
-                      >
-                        <Forward className="w-3 h-3" />
-                        <span>转发</span>
-                      </button>
-                      <button
-                        onClick={() => onDeleteMessage(msg)}
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/80 hover:bg-rose-50 active:bg-rose-100 border border-slate-200/70 text-slate-400 hover:text-rose-600 cursor-pointer"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                        <span>删除</span>
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </div>
+              <MessageItem
+                key={msg.id}
+                msg={msg}
+                isMine={isMine}
+                showTimeDivider={showTimeDivider}
+                copied={copiedId === msg.id}
+                onCopyText={handleCopyText}
+                onForward={onForwardMessage}
+                onDelete={onDeleteMessage}
+                onPreviewImage={onPreviewImage}
+              />
             );
           })
         )}

@@ -26,16 +26,42 @@
   scrollbar-width: none;
 }
 
-/* 全局精致深色模式（保留图片、视频、二维码原色） */
-html.dark {
-  filter: invert(0.9) hue-rotate(180deg);
-  background-color: #0b1120;
+/* 轻量高性能深色模式（不使用整页 filter:invert，避免 Android WebView 卡死） */
+html.dark body {
+  background-color: #0f172a;
+  color: #e2e8f0;
 }
-
-html.dark img,
-html.dark video,
-html.dark canvas {
-  filter: invert(1) hue-rotate(180deg);
+html.dark .bg-white,
+html.dark .bg-white\/95,
+html.dark .bg-white\/80 {
+  background-color: #1e293b !important;
+}
+html.dark .bg-slate-50,
+html.dark .bg-slate-50\/70,
+html.dark .bg-slate-100,
+html.dark .bg-slate-100\/90,
+html.dark .bg-\[\#f4f5f7\] {
+  background-color: #0f172a !important;
+}
+html.dark .bg-\[\#d9f7e6\] {
+  background-color: #064e3b !important;
+  border-color: #065f46 !important;
+  color: #ecfdf5 !important;
+}
+html.dark .text-slate-900,
+html.dark .text-slate-800,
+html.dark .text-slate-700 {
+  color: #f1f5f9 !important;
+}
+html.dark .text-slate-600,
+html.dark .text-slate-500 {
+  color: #94a3b8 !important;
+}
+html.dark .border-slate-200,
+html.dark .border-slate-200\/80,
+html.dark .border-slate-200\/70,
+html.dark .border-slate-100 {
+  border-color: #334155 !important;
 }
 
 /* 精致细滚动条 */
