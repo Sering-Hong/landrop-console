@@ -356,13 +356,48 @@ class LanDropDB {
 
   deleteConversation(id) {
     const filesDir = this.getConversationFilesDir(id);
+    const fileRows = this.db
+      .prepare('SELECT DISTINCT file_path FROM messages WHERE conversation_id = ? AND file_path IS NOT NULL')
+      .all(id);
     const res = this.db
       .prepare('DELETE FROM conversations WHERE id = ?')
       .run(id);
-    if (res.changes > 0 && fs.existsSync(filesDir)) {
-      fs.rmSync(filesDir, { recursive: true, force: true });
+    if (res.changes > 0) {
+      // 转发到其他对话的消息会共用原文件，只删除已无引用的文件，避免其他对话里的图片/文件丢失
+      for (const row of fileRows) {
+        this.removeFileIfUnreferenced(row.file_path);
+      }
+      try {
+        if (fs.existsSync(filesDir) && fs.readdirSync(filesDir).length === 0) {
+          fs.rmdirSync(filesDir);
+        }
+      } catch (_) {}
     }
     return res.changes > 0;
+  }
+
+  /** 缩略图统一放在 files/.thumbs 下，按原文件相对路径命名，转发消息天然共用 */
+  getThumbPath(relFilePath) {
+    const flat = String(relFilePath).replace(/[\\/]/g, '__');
+    const dir = path.join(this.filesDir, '.thumbs');
+    fs.mkdirSync(dir, { recursive: true });
+    return path.join(dir, `${flat}.jpg`);
+  }
+
+  removeFileIfUnreferenced(relFilePath) {
+    if (!relFilePath) return;
+    const refCount = this.db
+      .prepare('SELECT COUNT(*) as c FROM messages WHERE file_path = ?')
+      .get(relFilePath).c;
+    if (refCount > 0) return;
+    const fullPath = path.join(this.filesDir, relFilePath);
+    try {
+      if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);
+    } catch (_) {}
+    try {
+      const thumb = this.getThumbPath(relFilePath);
+      if (fs.existsSync(thumb)) fs.unlinkSync(thumb);
+    } catch (_) {}
   }
 
   getConversationFilesDir(conversationId) {
@@ -469,16 +504,8 @@ class LanDropDB {
     const msg = this.getMessage(id);
     if (!msg) return null;
     this.db.prepare('DELETE FROM messages WHERE id = ?').run(id);
-    if (msg.file_path) {
-      const fullPath = path.join(this.filesDir, msg.file_path);
-      // 仅当没有其他转发消息引用该文件时删除物理文件
-      const refCount = this.db
-        .prepare('SELECT COUNT(*) as c FROM messages WHERE file_path = ?')
-        .get(msg.file_path).c;
-      if (refCount === 0 && fs.existsSync(fullPath)) {
-        fs.unlinkSync(fullPath);
-      }
-    }
+    // 仅当没有其他转发消息引用该文件时删除物理文件
+    if (msg.file_path) this.removeFileIfUnreferenced(msg.file_path);
     return msg;
   }
 
@@ -491,15 +518,7 @@ class LanDropDB {
       .run(conversationId);
 
     for (const m of msgs) {
-      const refCount = this.db
-        .prepare('SELECT COUNT(*) as c FROM messages WHERE file_path = ?')
-        .get(m.file_path).c;
-      if (refCount === 0) {
-        const fullPath = path.join(this.filesDir, m.file_path);
-        if (fs.existsSync(fullPath)) {
-          fs.unlinkSync(fullPath);
-        }
-      }
+      this.removeFileIfUnreferenced(m.file_path);
     }
     return true;
   }

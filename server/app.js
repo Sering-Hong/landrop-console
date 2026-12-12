@@ -14,6 +14,7 @@ const {
   getClientIp,
   generateQrDataUrl,
 } = require('./network');
+const { mimeFromExt, isGenericMime, resolveFileType, sniffFile } = require('./filetype');
 
 const SAFE_INLINE_MIMES = new Set([
   'image/jpeg',
@@ -26,6 +27,7 @@ const SAFE_INLINE_MIMES = new Set([
   'video/mp4',
   'video/webm',
   'video/quicktime',
+  'video/3gpp',
   'audio/mpeg',
   'audio/mp3',
   'audio/wav',
@@ -638,22 +640,71 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
 
   const upload = multer({
     storage: multer.diskStorage({
-      destination: (req, _file, cb) => {
+      destination: (req, file, cb) => {
+        if (file.fieldname === 'thumb') {
+          const dir = path.join(db.filesDir, '.thumbs');
+          fs.mkdirSync(dir, { recursive: true });
+          return cb(null, dir);
+        }
         const dir = db.getConversationFilesDir(req.params.id);
         cb(null, dir);
       },
       filename: (_req, file, cb) => {
+        const uniquePrefix = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        if (file.fieldname === 'thumb') {
+          return cb(null, `tmp-${uniquePrefix}.jpg`);
+        }
         const original = decodeFilename(file.originalname);
         const safeBase = original.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 120);
-        const uniquePrefix = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         cb(null, `${uniquePrefix}-${safeBase}`);
       },
     }),
     limits: {
-      files: 50,
+      files: 51,
       fileSize: 4 * 1024 * 1024 * 1024,
     },
   });
+
+  // 客户端失败重试时携带同一个 clientId：若服务器其实已收下（只是响应丢失），直接返回已有消息，避免重复
+  const recentUploads = new Map(); // clientId -> { messages, at }
+  const UPLOAD_DEDUP_TTL = 30 * 60 * 1000;
+  function rememberUpload(clientId, messages) {
+    if (!clientId) return;
+    const now = Date.now();
+    recentUploads.set(clientId, { messages, at: now });
+    if (recentUploads.size > 500) {
+      for (const [key, val] of recentUploads) {
+        if (now - val.at > UPLOAD_DEDUP_TTL || recentUploads.size > 500) {
+          recentUploads.delete(key);
+        } else {
+          break;
+        }
+      }
+    }
+  }
+  function lookupUpload(clientId) {
+    if (!clientId) return null;
+    const hit = recentUploads.get(clientId);
+    if (!hit) return null;
+    if (Date.now() - hit.at > UPLOAD_DEDUP_TTL) {
+      recentUploads.delete(clientId);
+      return null;
+    }
+    // 确认消息仍存在（可能已被删除）
+    const alive = hit.messages.map((m) => db.getMessage(m.id)).filter(Boolean);
+    return alive.length === hit.messages.length ? alive : null;
+  }
+
+  function safeUnlink(p) {
+    try {
+      if (p && fs.existsSync(p)) fs.unlinkSync(p);
+    } catch (_) {}
+  }
+
+  function normalizeClientId(raw) {
+    const v = String(raw || '').trim();
+    return /^[A-Za-z0-9_-]{8,64}$/.test(v) ? v : '';
+  }
 
   app.post(
     '/api/conversations/:id/messages/upload',
@@ -661,30 +712,80 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
     (req, res, next) => {
       const conv = db.getConversation(req.params.id);
       if (!conv) return res.status(404).json({ error: '对话不存在' });
+      const cached = lookupUpload(normalizeClientId(req.query.clientId));
+      if (cached) {
+        // 不读取请求体直接返回，连接会被关闭，客户端按成功处理
+        res.setHeader('Connection', 'close');
+        return res.status(200).json({ messages: cached, duplicate: true });
+      }
       next();
     },
-    upload.array('files', 50),
+    upload.fields([
+      { name: 'files', maxCount: 50 },
+      { name: 'thumb', maxCount: 1 },
+    ]),
     (req, res) => {
-      const files = req.files || [];
+      const files = (req.files && req.files.files) || [];
+      const thumbFile = req.files && req.files.thumb ? req.files.thumb[0] : null;
+      const clientId = normalizeClientId(req.query.clientId || req.body?.clientId);
+
       if (files.length === 0) {
+        safeUnlink(thumbFile && thumbFile.path);
         return res.status(400).json({ error: '未收到任何文件' });
       }
+
+      const cached = lookupUpload(clientId);
+      if (cached) {
+        for (const f of files) safeUnlink(f.path);
+        safeUnlink(thumbFile && thumbFile.path);
+        return res.status(200).json({ messages: cached, duplicate: true });
+      }
+
       const caption = String(req.body?.caption || '').trim();
       const createdMessages = [];
 
       for (const f of files) {
-        const originalName = decodeFilename(f.originalname);
-        const msgType = classifyMime(f.mimetype, originalName);
-        const relPath = path.relative(db.filesDir, f.path);
+        const declaredName = decodeFilename(f.originalname);
+        const resolved = resolveFileType({
+          fullPath: f.path,
+          fileName: declaredName,
+          declaredMime: f.mimetype,
+        });
+
+        // 文件名补了扩展名时，同步重命名磁盘文件，方便在电脑本地目录直接打开
+        let finalPath = f.path;
+        if (resolved.fileName !== declaredName) {
+          const ext = path.extname(resolved.fileName);
+          if (ext && !f.path.toLowerCase().endsWith(ext.toLowerCase())) {
+            const renamed = `${f.path}${ext}`;
+            try {
+              fs.renameSync(f.path, renamed);
+              finalPath = renamed;
+            } catch (_) {}
+          }
+        }
+
+        const msgType = classifyMime(resolved.mime, resolved.fileName);
+        const relPath = path.relative(db.filesDir, finalPath);
+
+        // 单文件上传时附带的缩略图（客户端生成的 JPEG），校验文件头后归档
+        if (thumbFile && files.length === 1 && (msgType === 'image' || msgType === 'video')) {
+          const t = sniffFile(thumbFile.path);
+          if (t && ['image/jpeg', 'image/png', 'image/webp'].includes(t.mime) && thumbFile.size <= 2 * 1024 * 1024) {
+            try {
+              fs.renameSync(thumbFile.path, db.getThumbPath(relPath));
+            } catch (_) {}
+          }
+        }
 
         const msg = db.createMessage({
           conversationId: req.params.id,
           type: msgType,
           content: caption,
-          fileName: originalName,
+          fileName: resolved.fileName,
           filePath: relPath,
           fileSize: f.size,
-          mimeType: f.mimetype || 'application/octet-stream',
+          mimeType: resolved.mime,
           senderDeviceId: req.device.id,
           senderName: req.device.name,
           senderType: req.device.type,
@@ -692,7 +793,9 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
         createdMessages.push(msg);
         broadcast('message:created', { message: msg });
       }
+      safeUnlink(thumbFile && thumbFile.path);
 
+      rememberUpload(clientId, createdMessages);
       broadcast('conversations:updated', { conversations: db.listConversations() });
       res.status(201).json({ messages: createdMessages });
     }
@@ -733,19 +836,31 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
     res.json({ ok: true });
   });
 
+  function resolveMessageFile(messageId) {
+    const msg = db.getMessage(messageId);
+    if (!msg || !msg.file_path) return { error: 404, message: '文件不存在' };
+    const root = path.resolve(db.filesDir);
+    const fullPath = path.resolve(root, msg.file_path);
+    if (!fullPath.startsWith(root + path.sep) || !fs.existsSync(fullPath)) {
+      return { error: 404, message: '本地文件已丢失' };
+    }
+    return { msg, fullPath };
+  }
+
+  function effectiveMime(msg) {
+    const stored = String(msg.mime_type || '').toLowerCase();
+    if (!isGenericMime(stored)) return stored;
+    return mimeFromExt(msg.file_name) || 'application/octet-stream';
+  }
+
   // 文件读取 / 视频 Range 流式播放 / 安全下载（防 XSS）
   app.get('/api/files/:messageId', requireAuth, (req, res) => {
-    const msg = db.getMessage(req.params.messageId);
-    if (!msg || !msg.file_path) {
-      return res.status(404).json({ error: '文件不存在' });
-    }
-    const fullPath = path.resolve(db.filesDir, msg.file_path);
-    if (!fullPath.startsWith(path.resolve(db.filesDir)) || !fs.existsSync(fullPath)) {
-      return res.status(404).json({ error: '本地文件已丢失' });
-    }
+    const found = resolveMessageFile(req.params.messageId);
+    if (found.error) return res.status(found.error).json({ error: found.message });
+    const { msg, fullPath } = found;
 
     const stat = fs.statSync(fullPath);
-    const mime = String(msg.mime_type || 'application/octet-stream').toLowerCase();
+    const mime = effectiveMime(msg);
     const ext = path.extname(msg.file_name || '').toLowerCase();
     const canInline =
       req.query.download !== '1' &&
@@ -766,11 +881,24 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
     );
 
     const range = req.headers.range;
-    if (range) {
-      const parts = range.replace(/bytes=/, '').split('-');
-      const start = parseInt(parts[0], 10);
-      const end = parts[1] ? parseInt(parts[1], 10) : stat.size - 1;
-      if (start >= stat.size || end >= stat.size) {
+    if (range && /^bytes=\d*-\d*$/.test(String(range).trim())) {
+      const [rawStart, rawEnd] = String(range).trim().replace(/bytes=/, '').split('-');
+      let start;
+      let end;
+      if (rawStart === '') {
+        // 后缀范围：bytes=-500 表示最后 500 字节
+        const suffix = parseInt(rawEnd, 10);
+        if (!Number.isFinite(suffix) || suffix <= 0) {
+          res.status(416).setHeader('Content-Range', `bytes */${stat.size}`).end();
+          return;
+        }
+        start = Math.max(stat.size - suffix, 0);
+        end = stat.size - 1;
+      } else {
+        start = parseInt(rawStart, 10);
+        end = rawEnd ? Math.min(parseInt(rawEnd, 10), stat.size - 1) : stat.size - 1;
+      }
+      if (!Number.isFinite(start) || start >= stat.size || end < start) {
         res.status(416).setHeader('Content-Range', `bytes */${stat.size}`).end();
         return;
       }
@@ -783,6 +911,40 @@ function createLanDropServer({ dataDir, webDistDir, port = 17890, onOpenFolder }
 
     res.setHeader('Content-Length', stat.size);
     fs.createReadStream(fullPath).pipe(res);
+  });
+
+  // 缩略图：优先返回上传时生成的 JPEG 缩略图；没有缩略图时，浏览器可直接显示的图片退回原图
+  app.get('/api/files/:messageId/thumb', requireAuth, (req, res) => {
+    const found = resolveMessageFile(req.params.messageId);
+    if (found.error) return res.status(found.error).json({ error: found.message });
+    const { msg, fullPath } = found;
+
+    const thumbPath = db.getThumbPath(msg.file_path);
+    if (fs.existsSync(thumbPath)) {
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Cache-Control', 'private, max-age=604800');
+      return res.sendFile(path.resolve(thumbPath), {
+        dotfiles: 'allow',
+        headers: { 'Content-Type': 'image/jpeg' },
+      });
+    }
+
+    const mime = effectiveMime(msg);
+    const browserImage = [
+      'image/jpeg',
+      'image/jpg',
+      'image/png',
+      'image/gif',
+      'image/webp',
+      'image/avif',
+      'image/bmp',
+    ];
+    if (msg.type === 'image' && browserImage.includes(mime)) {
+      res.setHeader('Content-Type', mime);
+      res.setHeader('Cache-Control', 'private, max-age=86400');
+      return res.sendFile(fullPath, { dotfiles: 'allow', headers: { 'Content-Type': mime } });
+    }
+    return res.status(404).json({ error: 'NO_THUMBNAIL' });
   });
 
   // ---------- 托管前端构建产物 ----------

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowLeft,
@@ -18,6 +18,7 @@ import {
   Music,
   Paperclip,
   Pencil,
+  RotateCw,
   Send,
   Smartphone,
   Tablet,
@@ -25,8 +26,16 @@ import {
   UploadCloud,
   X,
 } from 'lucide-react';
-import { getFileUrl } from '../api';
+import { getFileUrl, getThumbUrl } from '../api';
+import { hasNativeBridge, LanDropNative } from '../native';
 import type { Conversation, DeviceInfo, Message } from '../types';
+import {
+  sourceFromFile,
+  sourceFromNative,
+  type StagedItem,
+  type UploadQueueApi,
+  type UploadSource,
+} from '../uploads';
 import { copyToClipboard, formatFileSize, formatShortTime } from '../utils';
 
 interface Props {
@@ -36,11 +45,17 @@ interface Props {
   loadingMore: boolean;
   currentDevice?: DeviceInfo;
   canOpenFolder: boolean;
-  uploading: { percent: number; speed: number; count: number } | null;
+  uploadQueue: UploadQueueApi;
+  staged: StagedItem[];
+  injectedText: { text: string; nonce: number } | null;
+  onStage: (sources: UploadSource[]) => void;
+  onRemoveStaged: (key: string) => void;
+  onSendStaged: (caption: string) => void;
+  onUploadNow: (sources: UploadSource[]) => void;
+  onSaveFile: (msg: Message) => void;
   onBackMobile: () => void;
   onLoadMore: () => void;
   onSendText: (text: string) => Promise<void>;
-  onUploadFiles: (files: File[], caption: string) => Promise<void>;
   onDeleteMessage: (msg: Message) => void;
   onForwardMessage: (msg: Message) => void;
   onPreviewImage: (msg: Message) => void;
@@ -106,7 +121,39 @@ interface MessageItemProps {
   onForward: (msg: Message) => void;
   onDelete: (msg: Message) => void;
   onPreviewImage: (msg: Message) => void;
+  onSave: (msg: Message) => void;
 }
+
+/** 消息中的图片：优先加载缩略图；缩略图也失败（如 HEIC 且无缩略图）时显示可下载的占位 */
+const MessageImage: React.FC<{ msg: Message; onPreview: (msg: Message) => void; onSave: (msg: Message) => void }> = ({
+  msg,
+  onPreview,
+  onSave,
+}) => {
+  const [stage, setStage] = useState<'thumb' | 'original' | 'failed'>('thumb');
+  if (stage === 'failed') {
+    return (
+      <button
+        onClick={() => onSave(msg)}
+        className="w-full h-40 bg-slate-100 flex flex-col items-center justify-center gap-1.5 text-slate-500 cursor-pointer"
+      >
+        <ImageIcon className="w-8 h-8 text-slate-400" />
+        <span className="text-xs">此格式无法在这里预览，点击保存后查看</span>
+      </button>
+    );
+  }
+  return (
+    <img
+      src={stage === 'thumb' ? getThumbUrl(msg.id) : getFileUrl(msg.id)}
+      alt={msg.file_name || '图片'}
+      loading="lazy"
+      decoding="async"
+      onClick={() => onPreview(msg)}
+      onError={() => setStage((s) => (s === 'thumb' ? 'original' : 'failed'))}
+      className="w-full max-h-72 min-h-24 object-cover cursor-zoom-in bg-slate-100"
+    />
+  );
+};
 
 const MessageItem = React.memo<MessageItemProps>(
   ({
@@ -118,6 +165,7 @@ const MessageItem = React.memo<MessageItemProps>(
     onForward,
     onDelete,
     onPreviewImage,
+    onSave,
   }) => {
     return (
       <div>
@@ -161,14 +209,7 @@ const MessageItem = React.memo<MessageItemProps>(
 
               {msg.type === 'image' && (
                 <div className="w-[min(78vw,320px)]">
-                  <img
-                    src={getFileUrl(msg.id)}
-                    alt={msg.file_name || '图片'}
-                    loading="lazy"
-                    decoding="async"
-                    onClick={() => onPreviewImage(msg)}
-                    className="w-full max-h-64 object-cover cursor-zoom-in bg-slate-100"
-                  />
+                  <MessageImage msg={msg} onPreview={onPreviewImage} onSave={onSave} />
                   <div className="px-3 py-2 flex items-center justify-between gap-2 bg-white">
                     <div className="min-w-0">
                       <div className="text-xs font-medium text-slate-700 truncate">
@@ -178,14 +219,13 @@ const MessageItem = React.memo<MessageItemProps>(
                         原图 · {formatFileSize(msg.file_size)}
                       </div>
                     </div>
-                    <a
-                      href={getFileUrl(msg.id, true)}
-                      download={msg.file_name || undefined}
-                      className="p-2 rounded-xl bg-slate-100 hover:bg-emerald-50 text-slate-600 hover:text-emerald-600 shrink-0"
-                      title="下载原图"
+                    <button
+                      onClick={() => onSave(msg)}
+                      className="p-2 rounded-xl bg-slate-100 hover:bg-emerald-50 text-slate-600 hover:text-emerald-600 shrink-0 cursor-pointer"
+                      title="保存原图"
                     >
                       <Download className="w-4 h-4" />
-                    </a>
+                    </button>
                   </div>
                   {msg.content && (
                     <div className="px-3 pb-2.5 text-xs text-slate-600 border-t border-slate-100 pt-2 whitespace-pre-wrap break-words">
@@ -199,7 +239,9 @@ const MessageItem = React.memo<MessageItemProps>(
                 <div className="w-[min(80vw,360px)]">
                   <video
                     src={getFileUrl(msg.id)}
+                    poster={getThumbUrl(msg.id)}
                     controls
+                    playsInline
                     preload="none"
                     className="w-full max-h-64 bg-black"
                   />
@@ -212,14 +254,13 @@ const MessageItem = React.memo<MessageItemProps>(
                         视频 · {formatFileSize(msg.file_size)}
                       </div>
                     </div>
-                    <a
-                      href={getFileUrl(msg.id, true)}
-                      download={msg.file_name || undefined}
-                      className="p-2 rounded-xl bg-slate-100 hover:bg-emerald-50 text-slate-600 hover:text-emerald-600 shrink-0"
-                      title="下载视频"
+                    <button
+                      onClick={() => onSave(msg)}
+                      className="p-2 rounded-xl bg-slate-100 hover:bg-emerald-50 text-slate-600 hover:text-emerald-600 shrink-0 cursor-pointer"
+                      title="保存视频"
                     >
                       <Download className="w-4 h-4" />
-                    </a>
+                    </button>
                   </div>
                 </div>
               )}
@@ -230,13 +271,13 @@ const MessageItem = React.memo<MessageItemProps>(
                     <div className="text-xs font-medium text-slate-700 truncate">
                       {msg.file_name}
                     </div>
-                    <a
-                      href={getFileUrl(msg.id, true)}
-                      download={msg.file_name || undefined}
-                      className="p-1 text-slate-400 hover:text-emerald-600 shrink-0"
+                    <button
+                      onClick={() => onSave(msg)}
+                      className="p-1 text-slate-400 hover:text-emerald-600 shrink-0 cursor-pointer"
+                      title="保存音频"
                     >
                       <Download className="w-4 h-4" />
-                    </a>
+                    </button>
                   </div>
                   <audio src={getFileUrl(msg.id)} controls preload="none" className="w-full h-9" />
                 </div>
@@ -256,14 +297,13 @@ const MessageItem = React.memo<MessageItemProps>(
                         {formatFileSize(msg.file_size)}
                       </div>
                     </div>
-                    <a
-                      href={getFileUrl(msg.id, true)}
-                      download={msg.file_name || undefined}
-                      className="px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-medium flex items-center gap-1 shrink-0"
+                    <button
+                      onClick={() => onSave(msg)}
+                      className="px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-medium flex items-center gap-1 shrink-0 cursor-pointer"
                     >
                       <Download className="w-3.5 h-3.5" />
                       保存
-                    </a>
+                    </button>
                   </div>
                   {msg.content && (
                     <div className="mt-2 pt-2 border-t border-slate-100 text-xs text-slate-600 whitespace-pre-wrap break-words">
@@ -274,7 +314,7 @@ const MessageItem = React.memo<MessageItemProps>(
               )}
             </div>
 
-            <div className="flex items-center gap-1 text-[11px] text-slate-400 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 px-0.5">
+            <div className="flex items-center gap-1 text-[11px] text-slate-400 pointer-fine:opacity-0 pointer-fine:group-hover:opacity-100 focus-within:opacity-100 px-0.5">
               {msg.type === 'text' && (
                 <button
                   onClick={() => onCopyText(msg)}
@@ -289,14 +329,13 @@ const MessageItem = React.memo<MessageItemProps>(
                 </button>
               )}
               {msg.type !== 'text' && (
-                <a
-                  href={getFileUrl(msg.id, true)}
-                  download={msg.file_name || undefined}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/80 hover:bg-white active:bg-slate-100 border border-slate-200/70 text-slate-600 hover:text-emerald-600"
+                <button
+                  onClick={() => onSave(msg)}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/80 hover:bg-white active:bg-slate-100 border border-slate-200/70 text-slate-600 hover:text-emerald-600 cursor-pointer"
                 >
                   <Download className="w-3 h-3" />
-                  <span>下载</span>
-                </a>
+                  <span>保存</span>
+                </button>
               )}
               <button
                 onClick={() => onForward(msg)}
@@ -306,7 +345,11 @@ const MessageItem = React.memo<MessageItemProps>(
                 <span>转发</span>
               </button>
               <button
-                onClick={() => onDelete(msg)}
+                onClick={() => {
+                  if (confirm('确定删除这条消息吗？电脑上对应的文件也会被删除（转发的副本除外）。')) {
+                    onDelete(msg);
+                  }
+                }}
                 className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/80 hover:bg-rose-50 active:bg-rose-100 border border-slate-200/70 text-slate-400 hover:text-rose-600 cursor-pointer"
               >
                 <Trash2 className="w-3 h-3" />
@@ -327,11 +370,17 @@ export const ChatArea: React.FC<Props> = ({
   loadingMore,
   currentDevice,
   canOpenFolder,
-  uploading,
+  uploadQueue,
+  staged,
+  injectedText,
+  onStage,
+  onRemoveStaged,
+  onSendStaged,
+  onUploadNow,
+  onSaveFile,
   onBackMobile,
   onLoadMore,
   onSendText,
-  onUploadFiles,
   onDeleteMessage,
   onForwardMessage,
   onPreviewImage,
@@ -342,7 +391,7 @@ export const ChatArea: React.FC<Props> = ({
   onNotify,
 }) => {
   const [input, setInput] = useState('');
-  const [stagedFiles, setStagedFiles] = useState<File[]>([]);
+  const [queueExpanded, setQueueExpanded] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
@@ -350,6 +399,8 @@ export const ChatArea: React.FC<Props> = ({
 
   const listRef = useRef<HTMLDivElement>(null);
   const listEndRef = useRef<HTMLDivElement>(null);
+  const listContentRef = useRef<HTMLDivElement>(null);
+  const stickToBottom = useRef(true);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -357,6 +408,14 @@ export const ChatArea: React.FC<Props> = ({
 
   const prevLastMsgId = useRef<string | null>(null);
   const prevConvId = useRef<string | null>(null);
+  const nativeBridge = hasNativeBridge();
+
+  // 从其他应用分享来的文字填入输入框
+  useEffect(() => {
+    if (injectedText?.text) {
+      setInput((prev) => (prev ? `${prev}\n${injectedText.text}` : injectedText.text));
+    }
+  }, [injectedText]);
 
   // 仅在切换对话或底部新增消息时滚动到底部（翻看历史记录加载更早消息时不强制拉回底部）
   useEffect(() => {
@@ -364,14 +423,26 @@ export const ChatArea: React.FC<Props> = ({
     if (conversation?.id !== prevConvId.current) {
       prevConvId.current = conversation?.id || null;
       prevLastMsgId.current = lastId;
-      listEndRef.current?.scrollIntoView({ behavior: 'auto' });
+      stickToBottom.current = true;
+      if (listRef.current) listRef.current.scrollTop = listRef.current.scrollHeight;
       return;
     }
     if (lastId && lastId !== prevLastMsgId.current) {
       prevLastMsgId.current = lastId;
-      listEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+      const el = listRef.current;
+      const last = messages[messages.length - 1];
+      const mine = Boolean(currentDevice && last?.sender_device_id === currentDevice.id);
+      const nearBottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 400;
+      // 正在翻看历史时，别人发来的新消息不强制拉回底部，改为显示「最新消息」按钮
+      if (mine || nearBottom) {
+        // 直接跳到底部（平滑滚动的中间过程会触发 onScroll，把「贴底」状态误判为已离开底部）
+        stickToBottom.current = true;
+        if (el) el.scrollTop = el.scrollHeight;
+      } else {
+        setShowScrollBottom(true);
+      }
     }
-  }, [messages, conversation?.id]);
+  }, [messages, conversation?.id, currentDevice]);
 
   // 输入框随内容自动增高（移动端单行起步更省空间）
   useEffect(() => {
@@ -385,40 +456,41 @@ export const ChatArea: React.FC<Props> = ({
     const el = listRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickToBottom.current = distanceFromBottom < 80;
     setShowScrollBottom(distanceFromBottom > 240);
   };
 
-  // 预生成待发送图片的缩略图 URL
-  const stagedPreviews = useMemo(() => {
-    return stagedFiles.map((file) => ({
-      file,
-      url: file.type.startsWith('image/') ? URL.createObjectURL(file) : null,
-    }));
-  }, [stagedFiles]);
-
+  // 图片加载完成后消息高度会变化：如果之前停在底部，就继续贴住底部
   useEffect(() => {
-    return () => {
-      stagedPreviews.forEach((p) => {
-        if (p.url) URL.revokeObjectURL(p.url);
-      });
-    };
-  }, [stagedPreviews]);
+    const content = listContentRef.current;
+    const el = listRef.current;
+    if (!content || !el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      if (stickToBottom.current) el.scrollTop = el.scrollHeight;
+    });
+    ro.observe(content);
+    return () => ro.disconnect();
+  }, [conversation?.id]);
 
   const handleSend = async () => {
     if (!conversation || sending) return;
     const text = input.trim();
-    const filesToSend = [...stagedFiles];
-    if (!text && filesToSend.length === 0) return;
+    if (!text && staged.length === 0) return;
 
     setSending(true);
     try {
-      if (filesToSend.length > 0) {
-        setStagedFiles([]);
+      if (staged.length > 0) {
         setInput('');
-        await onUploadFiles(filesToSend, text);
+        onSendStaged(text);
       } else if (text) {
         setInput('');
-        await onSendText(text);
+        try {
+          await onSendText(text);
+        } catch (err) {
+          // 发送失败时把文字放回输入框，避免内容丢失
+          setInput((cur) => cur || text);
+          throw err;
+        }
       }
       textareaRef.current?.focus();
     } catch (err: any) {
@@ -429,6 +501,9 @@ export const ChatArea: React.FC<Props> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    // 手机软键盘的回车用于换行，点「发送」按钮发送；电脑上 Enter 发送、Shift+Enter 换行
+    if (nativeBridge || window.matchMedia('(pointer: coarse)').matches) return;
+    if (e.nativeEvent.isComposing) return;
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       handleSend();
@@ -457,7 +532,7 @@ export const ChatArea: React.FC<Props> = ({
     }
     if (pastedFiles.length > 0) {
       e.preventDefault();
-      setStagedFiles((prev) => [...prev, ...pastedFiles]);
+      onStage(pastedFiles.map(sourceFromFile));
     }
   };
 
@@ -484,11 +559,7 @@ export const ChatArea: React.FC<Props> = ({
     setDragging(false);
     const files = Array.from(e.dataTransfer.files || []);
     if (files.length > 0 && conversation) {
-      try {
-        await onUploadFiles(files, '');
-      } catch (err: any) {
-        onNotify(err.message || '拖拽上传失败');
-      }
+      onUploadNow(files.map(sourceFromFile));
     }
   };
 
@@ -500,6 +571,29 @@ export const ChatArea: React.FC<Props> = ({
       setTimeout(() => setCopiedId((cur) => (cur === msg.id ? null : cur)), 1500);
     }
   };
+
+  const pickNative = async (kind: 'media' | 'files') => {
+    try {
+      const res =
+        kind === 'media'
+          ? await LanDropNative.pickMedia({ multiple: true })
+          : await LanDropNative.pickFiles({ multiple: true });
+      if (res.files.length > 0) onUploadNow(res.files.map(sourceFromNative));
+    } catch (err: any) {
+      onNotify(err?.message || '打开选择器失败');
+    }
+  };
+
+  const queueItems = uploadQueue.items;
+  const activeQueue = queueItems.filter((it) => it.status === 'queued' || it.status === 'uploading');
+  const failedQueue = queueItems.filter((it) => it.status === 'error');
+  const queueTotalBytes = queueItems.reduce((sum, it) => sum + Math.max(it.size, 0), 0);
+  const queueLoadedBytes = queueItems.reduce(
+    (sum, it) => sum + (it.status === 'done' ? Math.max(it.size, 0) : it.status === 'uploading' ? it.loaded : 0),
+    0
+  );
+  const queueDone = queueItems.filter((it) => it.status === 'done').length;
+  const queuePercent = queueTotalBytes > 0 ? Math.min(100, Math.round((queueLoadedBytes / queueTotalBytes) * 100)) : 0;
 
   if (!conversation) {
     return (
@@ -618,8 +712,9 @@ export const ChatArea: React.FC<Props> = ({
       <div
         ref={listRef}
         onScroll={handleListScroll}
-        className="flex-1 overflow-y-auto overflow-x-hidden px-3 sm:px-6 py-4 space-y-4"
+        className="flex-1 overflow-y-auto overflow-x-hidden px-3 sm:px-6 py-4"
       >
+        <div ref={listContentRef} className="space-y-4 min-h-full">
         {hasMoreMessages && messages.length > 0 && (
           <div className="flex justify-center pb-1">
             <button
@@ -663,11 +758,13 @@ export const ChatArea: React.FC<Props> = ({
                 onForward={onForwardMessage}
                 onDelete={onDeleteMessage}
                 onPreviewImage={onPreviewImage}
+                onSave={onSaveFile}
               />
             );
           })
         )}
         <div ref={listEndRef} />
+        </div>
       </div>
 
       {/* 回到底部悬浮按钮 */}
@@ -681,63 +778,134 @@ export const ChatArea: React.FC<Props> = ({
         </button>
       )}
 
-      {/* 上传进度条 */}
-      {uploading && (
-        <div className="px-4 py-2 bg-emerald-50 border-t border-emerald-200/70 flex items-center gap-3">
-          <div className="flex-1">
-            <div className="flex items-center justify-between text-xs text-emerald-800 font-medium mb-1">
-              <span>正在局域网传输 {uploading.count} 个文件...</span>
-              <span>
-                {uploading.percent}% · {formatFileSize(uploading.speed)}/s
+      {/* 上传队列：总进度 + 可展开的逐个文件状态（失败可重试） */}
+      {queueItems.length > 0 && (
+        <div
+          className={`border-t px-3 sm:px-4 py-2 shrink-0 ${
+            failedQueue.length > 0 && activeQueue.length === 0
+              ? 'bg-rose-50 border-rose-200/70'
+              : 'bg-emerald-50 border-emerald-200/70'
+          }`}
+        >
+          <button
+            onClick={() => setQueueExpanded((v) => !v)}
+            className="w-full text-left cursor-pointer"
+          >
+            <div className="flex items-center justify-between text-xs font-medium mb-1 gap-2">
+              <span className={failedQueue.length > 0 && activeQueue.length === 0 ? 'text-rose-700' : 'text-emerald-800'}>
+                {activeQueue.length > 0
+                  ? `正在发送 ${Math.min(queueDone + 1, queueItems.length)}/${queueItems.length}`
+                  : failedQueue.length > 0
+                    ? `${failedQueue.length} 个文件发送失败，点此查看`
+                    : `已发送 ${queueDone} 个文件`}
+              </span>
+              <span className="text-emerald-800 shrink-0">
+                {activeQueue.length > 0
+                  ? `${queuePercent}% · ${formatFileSize(uploadQueue.speed)}/s`
+                  : queueExpanded
+                    ? '收起'
+                    : '详情'}
               </span>
             </div>
-            <div className="h-1.5 w-full bg-emerald-200/80 rounded-full overflow-hidden">
-              <div
-                className="h-full bg-emerald-500 rounded-full transition-all duration-150"
-                style={{ width: `${uploading.percent}%` }}
-              />
+            {activeQueue.length > 0 && (
+              <div className="h-1.5 w-full bg-emerald-200/80 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-emerald-500 rounded-full transition-all duration-150"
+                  style={{ width: `${queuePercent}%` }}
+                />
+              </div>
+            )}
+          </button>
+          {(queueExpanded || (failedQueue.length > 0 && activeQueue.length === 0)) && (
+            <div className="mt-2 max-h-44 overflow-y-auto space-y-1.5">
+              {queueItems.map((it) => {
+                const pct = it.size > 0 ? Math.min(100, Math.round((it.loaded / it.size) * 100)) : 0;
+                return (
+                  <div
+                    key={it.id}
+                    className="flex items-center gap-2 bg-white/80 rounded-lg px-2 py-1.5 text-[11px]"
+                  >
+                    <div className="flex-1 min-w-0">
+                      <div className="truncate text-slate-700 font-medium">{it.name}</div>
+                      <div
+                        className={
+                          it.status === 'error' ? 'text-rose-600' : 'text-slate-400'
+                        }
+                      >
+                        {it.status === 'uploading' && `${pct}% · ${formatFileSize(it.size)}`}
+                        {it.status === 'queued' && (it.error || `等待中 · ${formatFileSize(it.size)}`)}
+                        {it.status === 'done' && '已发送'}
+                        {it.status === 'cancelled' && '已取消'}
+                        {it.status === 'error' && (it.error || '发送失败')}
+                      </div>
+                    </div>
+                    {it.status === 'error' && (
+                      <button
+                        onClick={() => uploadQueue.retry(it.id)}
+                        className="p-1.5 rounded-lg bg-emerald-500 text-white cursor-pointer"
+                        title="重试"
+                      >
+                        <RotateCw className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    {(it.status === 'queued' || it.status === 'uploading' || it.status === 'error') && (
+                      <button
+                        onClick={() => uploadQueue.cancel(it.id)}
+                        className="p-1.5 rounded-lg bg-slate-200/80 text-slate-600 hover:bg-rose-500 hover:text-white cursor-pointer"
+                        title={it.status === 'error' ? '移除' : '取消'}
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
             </div>
-          </div>
+          )}
         </div>
       )}
 
-      {/* 粘贴/暂存的附件预览条 */}
-      {stagedPreviews.length > 0 && (
-        <div className="px-4 py-2.5 bg-white border-t border-slate-200/80 flex items-center gap-2 overflow-x-auto">
-          {stagedPreviews.map((item, idx) => (
-            <div
-              key={idx}
-              className="relative group flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-xl p-1.5 pr-7 shrink-0 max-w-[200px]"
-            >
-              {item.url ? (
-                <img
-                  src={item.url}
-                  alt={item.file.name}
-                  className="w-10 h-10 rounded-lg object-cover shrink-0"
-                />
-              ) : (
-                <div className="w-10 h-10 rounded-lg bg-white border border-slate-200 flex items-center justify-center shrink-0">
-                  {getFileIcon(item.file.name)}
-                </div>
-              )}
-              <div className="min-w-0">
-                <div className="text-xs font-medium text-slate-700 truncate">
-                  {item.file.name}
-                </div>
-                <div className="text-[10px] text-slate-400">
-                  {formatFileSize(item.file.size)}
-                </div>
-              </div>
-              <button
-                onClick={() =>
-                  setStagedFiles((prev) => prev.filter((_, i) => i !== idx))
-                }
-                className="absolute right-1.5 top-1.5 p-0.5 rounded-full bg-slate-200/80 hover:bg-rose-500 hover:text-white text-slate-500 transition cursor-pointer"
+      {/* 粘贴 / 分享进来的待发送附件 */}
+      {staged.length > 0 && (
+        <div className="px-4 py-2.5 bg-white border-t border-slate-200/80 shrink-0">
+          <div className="text-[11px] text-slate-500 mb-1.5">
+            待发送 {staged.length} 个文件，可补充一句说明后点「发送」
+          </div>
+          <div className="flex items-center gap-2 overflow-x-auto">
+            {staged.map((item) => (
+              <div
+                key={item.key}
+                className="relative group flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-xl p-1.5 pr-7 shrink-0 max-w-[200px]"
               >
-                <X className="w-3 h-3" />
-              </button>
-            </div>
-          ))}
+                {item.previewUrl ? (
+                  <img
+                    src={item.previewUrl}
+                    alt={item.name}
+                    className="w-10 h-10 rounded-lg object-cover shrink-0 bg-slate-100"
+                    onError={(e) => {
+                      (e.currentTarget as HTMLImageElement).style.visibility = 'hidden';
+                    }}
+                  />
+                ) : (
+                  <div className="w-10 h-10 rounded-lg bg-white border border-slate-200 flex items-center justify-center shrink-0">
+                    {getFileIcon(item.name)}
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-slate-700 truncate">{item.name}</div>
+                  <div className="text-[10px] text-slate-400">
+                    {item.size >= 0 ? formatFileSize(item.size) : '大小未知'}
+                  </div>
+                </div>
+                <button
+                  onClick={() => onRemoveStaged(item.key)}
+                  className="absolute right-1.5 top-1.5 p-0.5 rounded-full bg-slate-200/80 hover:bg-rose-500 hover:text-white text-slate-500 transition cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 
@@ -753,7 +921,7 @@ export const ChatArea: React.FC<Props> = ({
           onChange={(e) => {
             const files = Array.from(e.target.files || []);
             if (files.length > 0) {
-              onUploadFiles(files, '').catch((err) => onNotify(err.message));
+              onUploadNow(files.map(sourceFromFile));
             }
             e.target.value = '';
           }}
@@ -766,7 +934,7 @@ export const ChatArea: React.FC<Props> = ({
           onChange={(e) => {
             const files = Array.from(e.target.files || []);
             if (files.length > 0) {
-              onUploadFiles(files, '').catch((err) => onNotify(err.message));
+              onUploadNow(files.map(sourceFromFile));
             }
             e.target.value = '';
           }}
@@ -776,7 +944,9 @@ export const ChatArea: React.FC<Props> = ({
         <div className="flex items-center justify-between mb-2">
           <div className="flex items-center gap-1">
             <button
-              onClick={() => imageInputRef.current?.click()}
+              onClick={() =>
+                nativeBridge ? pickNative('media') : imageInputRef.current?.click()
+              }
               className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl hover:bg-emerald-50 text-slate-600 hover:text-emerald-700 text-xs font-medium transition cursor-pointer"
               title="选择照片/视频（原图无损发送）"
             >
@@ -784,7 +954,9 @@ export const ChatArea: React.FC<Props> = ({
               <span>传照片</span>
             </button>
             <button
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() =>
+                nativeBridge ? pickNative('files') : fileInputRef.current?.click()
+              }
               className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl hover:bg-blue-50 text-slate-600 hover:text-blue-700 text-xs font-medium transition cursor-pointer"
               title="选择任意文件批量发送"
             >
@@ -807,11 +979,12 @@ export const ChatArea: React.FC<Props> = ({
             onKeyDown={handleKeyDown}
             onPaste={handlePaste}
             placeholder={`发送到「${conversation.name}」...`}
+            enterKeyHint={nativeBridge ? 'enter' : 'send'}
             className="flex-1 resize-none rounded-2xl bg-slate-100/90 focus:bg-white border border-transparent focus:border-emerald-400 px-3.5 py-2.5 text-sm text-slate-800 placeholder:text-slate-400 outline-none transition max-h-32 leading-5"
           />
           <button
             onClick={handleSend}
-            disabled={sending || (!input.trim() && stagedFiles.length === 0)}
+            disabled={sending || (!input.trim() && staged.length === 0)}
             className="h-10 px-4 sm:px-5 rounded-2xl bg-emerald-500 hover:bg-emerald-600 active:scale-[0.98] disabled:opacity-40 disabled:cursor-not-allowed text-white font-semibold text-sm flex items-center gap-1.5 shadow-sm shadow-emerald-500/20 transition shrink-0 cursor-pointer"
           >
             <Send className="w-4 h-4" />

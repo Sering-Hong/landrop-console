@@ -280,6 +280,52 @@ export function getFileUrl(messageId: string, download = false): string {
   return buildApiUrl(`/api/files/${messageId}${qs ? `?${qs}` : ''}`);
 }
 
+export function getThumbUrl(messageId: string): string {
+  const token = getDeviceToken();
+  const qs = token ? `?token=${encodeURIComponent(token)}` : '';
+  return buildApiUrl(`/api/files/${messageId}/thumb${qs}`);
+}
+
+/** 原生下载使用：不在 URL 中携带 token，改用请求头 */
+export function getRawDownloadUrl(messageId: string): string {
+  return buildApiUrl(`/api/files/${messageId}?download=1`);
+}
+
+export function getUploadUrl(conversationId: string, clientId: string): string {
+  return buildApiUrl(
+    `/api/conversations/${conversationId}/messages/upload?clientId=${encodeURIComponent(clientId)}`
+  );
+}
+
+export class UploadError extends Error {
+  status: number;
+  retryable: boolean;
+  constructor(message: string, status: number, retryable: boolean) {
+    super(message);
+    this.status = status;
+    this.retryable = retryable;
+  }
+}
+
+/** 解析上传响应；4xx（除超时/限流）视为不可重试 */
+export function parseUploadResponse(status: number, body: string): { messages: Message[] } {
+  if (status >= 200 && status < 300) {
+    try {
+      const data = JSON.parse(body);
+      return { messages: Array.isArray(data.messages) ? data.messages : [] };
+    } catch {
+      throw new UploadError('解析服务器响应失败', status, true);
+    }
+  }
+  let errMsg = `上传失败 (${status})`;
+  try {
+    const parsed = JSON.parse(body);
+    errMsg = parsed.message || parsed.error || errMsg;
+  } catch (_) {}
+  const retryable = status === 0 || status >= 500 || status === 408 || status === 429;
+  throw new UploadError(errMsg, status, retryable);
+}
+
 export const api = {
   getAuthStatus: () => request<AuthStatus>('/api/auth/status'),
 
@@ -405,55 +451,79 @@ export const api = {
       body: JSON.stringify({ content }),
     }),
 
-  uploadFiles: (
+  /**
+   * 浏览器 / 桌面端单文件上传（每个文件一个请求，失败只影响这一个文件，可单独重试）。
+   * 30 秒没有任何上传进度视为连接僵死，主动中断以便重试。
+   */
+  uploadOne: (
     conversationId: string,
-    files: File[],
-    caption: string,
-    onProgress?: (percent: number, speedBytesPerSec: number) => void
+    file: File,
+    options: {
+      clientId: string;
+      caption?: string;
+      thumb?: Blob | null;
+      onProgress?: (loaded: number, total: number) => void;
+      signal?: AbortSignal;
+    }
   ): Promise<{ messages: Message[] }> => {
     return new Promise((resolve, reject) => {
       const formData = new FormData();
-      for (const file of files) {
-        formData.append('files', file);
-      }
-      if (caption.trim()) {
-        formData.append('caption', caption.trim());
-      }
+      if (options.caption?.trim()) formData.append('caption', options.caption.trim());
+      if (options.thumb) formData.append('thumb', options.thumb, 'thumb.jpg');
+      formData.append('files', file, file.name || 'file');
 
       const xhr = new XMLHttpRequest();
-      xhr.open('POST', buildApiUrl(`/api/conversations/${conversationId}/messages/upload`));
+      xhr.open('POST', getUploadUrl(conversationId, options.clientId));
       const token = getDeviceToken();
-      if (token) {
-        xhr.setRequestHeader('X-Device-Token', token);
-      }
+      if (token) xhr.setRequestHeader('X-Device-Token', token);
 
-      const startTime = Date.now();
+      let stallTimer: number | null = null;
+      let stalled = false;
+      const armStall = () => {
+        if (stallTimer) window.clearTimeout(stallTimer);
+        stallTimer = window.setTimeout(() => {
+          stalled = true;
+          xhr.abort();
+        }, 30000);
+      };
+      const cleanup = () => {
+        if (stallTimer) window.clearTimeout(stallTimer);
+        options.signal?.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => xhr.abort();
+      options.signal?.addEventListener('abort', onAbort);
+
       xhr.upload.onprogress = (e) => {
-        if (e.lengthComputable && onProgress) {
-          const percent = Math.round((e.loaded / e.total) * 100);
-          const elapsed = Math.max((Date.now() - startTime) / 1000, 0.1);
-          onProgress(percent, e.loaded / elapsed);
+        armStall();
+        if (options.onProgress) {
+          options.onProgress(e.loaded, e.lengthComputable ? e.total : file.size);
         }
       };
-
+      xhr.upload.onload = () => {
+        // 请求体已发完，等待服务器落盘响应，不再按进度判断僵死
+        if (stallTimer) window.clearTimeout(stallTimer);
+      };
       xhr.onload = () => {
-        if (xhr.status >= 200 && xhr.status < 300) {
-          try {
-            resolve(JSON.parse(xhr.responseText));
-          } catch {
-            reject(new Error('解析服务器响应失败'));
-          }
-        } else {
-          let errMsg = `上传失败 (${xhr.status})`;
-          try {
-            const parsed = JSON.parse(xhr.responseText);
-            errMsg = parsed.error || parsed.message || errMsg;
-          } catch (_) {}
-          reject(new Error(errMsg));
+        cleanup();
+        try {
+          resolve(parseUploadResponse(xhr.status, xhr.responseText));
+        } catch (err) {
+          reject(err);
         }
       };
-
-      xhr.onerror = () => reject(new Error('网络异常，上传中断'));
+      xhr.onerror = () => {
+        cleanup();
+        reject(new UploadError('网络异常，上传中断', 0, true));
+      };
+      xhr.onabort = () => {
+        cleanup();
+        if (stalled) {
+          reject(new UploadError('连接长时间无响应，已中断', 0, true));
+        } else {
+          reject(new UploadError('已取消', -1, false));
+        }
+      };
+      armStall();
       xhr.send(formData);
     });
   },

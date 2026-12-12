@@ -1,10 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   Check,
-  ChevronLeft,
-  ChevronRight,
   Copy,
-  Download,
   Laptop,
   Pencil,
   Plus,
@@ -19,7 +16,6 @@ import {
 } from 'lucide-react';
 import {
   api,
-  getFileUrl,
   getSavedHosts,
   getServerBaseUrl,
   isNativeApp,
@@ -840,97 +836,3 @@ export const ForwardModal: React.FC<ForwardModalProps> = ({
 };
 
 /* ==================== 5. 原图全屏灯箱 ==================== */
-interface LightboxModalProps {
-  images: Message[];
-  activeId: string | null;
-  onChange: (id: string | null) => void;
-}
-
-export const LightboxModal: React.FC<LightboxModalProps> = ({
-  images,
-  activeId,
-  onChange,
-}) => {
-  const index = images.findIndex((m) => m.id === activeId);
-  const current = index >= 0 ? images[index] : null;
-
-  useEffect(() => {
-    if (!current) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onChange(null);
-      if (e.key === 'ArrowLeft' && index > 0) onChange(images[index - 1].id);
-      if (e.key === 'ArrowRight' && index < images.length - 1)
-        onChange(images[index + 1].id);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [current, index, images, onChange]);
-
-  if (!current) return null;
-
-  return (
-    <div
-      className="fixed inset-0 z-50 bg-black/90 flex flex-col items-center justify-center p-4"
-      onClick={() => onChange(null)}
-    >
-      <div
-        className="absolute top-4 inset-x-4 flex items-center justify-between text-white"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="text-xs sm:text-sm truncate max-w-[65%]">
-          <span className="font-medium">{current.file_name}</span>
-          <span className="text-white/60 ml-2">
-            {formatFileSize(current.file_size)} · {index + 1}/{images.length}
-          </span>
-        </div>
-        <div className="flex items-center gap-2">
-          <a
-            href={getFileUrl(current.id, true)}
-            download={current.file_name || undefined}
-            className="px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-medium flex items-center gap-1.5"
-          >
-            <Download className="w-4 h-4" />
-            下载原图
-          </a>
-          <button
-            onClick={() => onChange(null)}
-            className="p-2 rounded-xl bg-white/15 hover:bg-white/25 cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
-        </div>
-      </div>
-
-      {index > 0 && (
-        <button
-          onClick={(e) => {
-            e.stopPropagation();
-            onChange(images[index - 1].id);
-          }}
-          className="absolute left-4 top-1/2 -translate-y-1/2 p-2.5 rounded-full bg-white/15 hover:bg-white/25 text-white cursor-pointer"
-        >
-          <ChevronLeft className="w-6 h-6" />
-        </button>
-      )}
-
-      <img
-        src={getFileUrl(current.id)}
-        alt={current.file_name || ''}
-        onClick={(e) => e.stopPropagation()}
-        className="max-h-[82vh] max-w-[92vw] object-contain rounded-lg shadow-2xl"
-      />
-
-      {index < images.length - 1 && (
-        <button
-          onClick={(e) => {
-            e.stopPropagation();
-            onChange(images[index + 1].id);
-          }}
-          className="absolute right-4 top-1/2 -translate-y-1/2 p-2.5 rounded-full bg-white/15 hover:bg-white/25 text-white cursor-pointer"
-        >
-          <ChevronRight className="w-6 h-6" />
-        </button>
-      )}
-    </div>
-  );
-};

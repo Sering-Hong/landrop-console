@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { App as CapApp } from '@capacitor/app';
 import {
   api,
   buildWsUrl,
@@ -12,15 +13,25 @@ import {
 } from './api';
 import { ChatArea } from './components/ChatArea';
 import { MediaDrawer } from './components/MediaDrawer';
+import { LightboxModal } from './components/Lightbox';
 import {
   CategoryModal,
   ConnectModal,
   ConversationModal,
   ForwardModal,
-  LightboxModal,
 } from './components/Modals';
 import { PairingScreen } from './components/PairingScreen';
 import { Sidebar } from './components/Sidebar';
+import { saveMessageFile, saveMessageFiles } from './fileActions';
+import { hasNativeBridge, LanDropNative, type SharedItems } from './native';
+import {
+  releaseStaged,
+  sourceFromNative,
+  toStaged,
+  useUploadQueue,
+  type StagedItem,
+  type UploadSource,
+} from './uploads';
 import type {
   AuthStatus,
   Category,
@@ -29,6 +40,20 @@ import type {
   Message,
   SearchResult,
 } from './types';
+
+/** 合并消息列表：按 id 去重、按时间排序（断线重连 / 切回前台补拉时不丢已加载的历史） */
+function mergeMessages(prev: Message[], incoming: Message[]): Message[] {
+  if (incoming.length === 0) return prev;
+  const map = new Map<string, Message>();
+  for (const m of prev) map.set(m.id, m);
+  let changed = false;
+  for (const m of incoming) {
+    if (!map.has(m.id)) changed = true;
+    map.set(m.id, m);
+  }
+  if (!changed) return prev;
+  return Array.from(map.values()).sort((a, b) => a.created_at - b.created_at);
+}
 
 export function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
@@ -52,6 +77,9 @@ export function App() {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
     localStorage.setItem('landrop_dark_mode', darkMode ? '1' : '0');
+    if (hasNativeBridge()) {
+      LanDropNative.setSystemBars({ dark: darkMode }).catch(() => {});
+    }
   }, [darkMode]);
 
   // 移动端双视图切换（列表 <-> 聊天）
@@ -61,12 +89,9 @@ export function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
 
-  // 上传进度
-  const [uploading, setUploading] = useState<{
-    percent: number;
-    speed: number;
-    count: number;
-  } | null>(null);
+  // 待发送附件（粘贴 / 从其他应用分享进来）
+  const [staged, setStaged] = useState<StagedItem[]>([]);
+  const [injectedText, setInjectedText] = useState<{ text: string; nonce: number } | null>(null);
 
   // 弹窗状态
   const [connectOpen, setConnectOpen] = useState(false);
@@ -76,6 +101,7 @@ export function App() {
   const [mediaDrawerOpen, setMediaDrawerOpen] = useState(false);
   const [forwardingMsg, setForwardingMsg] = useState<Message | null>(null);
   const [lightboxId, setLightboxId] = useState<string | null>(null);
+  const [lightboxGallery, setLightboxGallery] = useState<Message[] | null>(null);
 
   // Toast 提示
   const [toast, setToast] = useState<string | null>(null);
@@ -89,6 +115,21 @@ export function App() {
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast(null), 2600);
   }, []);
+
+  // 上传成功后立即并入当前对话（不依赖 WebSocket，断线时自己发的文件也能马上看到）
+  const uploadQueue = useUploadQueue({
+    onUploaded: (msgs) => {
+      const forActive = msgs.filter((m) => m.conversation_id === activeConvIdRef.current);
+      if (forActive.length > 0) setMessages((prev) => mergeMessages(prev, forActive));
+    },
+    onBatchFinished: ({ done, failed }) => {
+      if (failed > 0) {
+        showToast(`${done} 个发送成功，${failed} 个失败，可在上传列表中重试`);
+      } else if (done > 0) {
+        showToast(`成功发送 ${done} 个文件`);
+      }
+    },
+  });
 
   // 1. 检查认证与设备状态（支持多台电脑自动故障切换，且断网不清空已存 token）
   const checkAuth = useCallback(async () => {
@@ -217,13 +258,18 @@ export function App() {
 
   // 3. 加载当前对话最新 40 条消息（避免一次性解码大量原图撑爆手机内存）
   const PAGE_SIZE = 40;
-  const loadMessages = useCallback(async (convId: string) => {
+  const loadMessages = useCallback(async (convId: string, mode: 'replace' | 'merge' = 'replace') => {
     try {
       const res = await api.getMessages(convId, { limit: PAGE_SIZE });
-      setMessages(res.messages);
-      setHasMoreMessages(res.messages.length >= PAGE_SIZE);
+      if (activeConvIdRef.current !== convId) return;
+      if (mode === 'merge') {
+        setMessages((prev) => mergeMessages(prev, res.messages));
+      } else {
+        setMessages(res.messages);
+        setHasMoreMessages(res.messages.length >= PAGE_SIZE);
+      }
     } catch (err: any) {
-      showToast(err.message || '加载消息失败');
+      if (mode === 'replace') showToast(err.message || '加载消息失败');
     }
   }, [showToast]);
 
@@ -255,6 +301,8 @@ export function App() {
 
   useEffect(() => {
     if (authStatus?.authenticated && activeConvId) {
+      setMessages([]);
+      setHasMoreMessages(false);
       loadMessages(activeConvId);
       setUnreadCounts((prev) => {
         if (!prev[activeConvId]) return prev;
@@ -273,6 +321,7 @@ export function App() {
     let reconnectTimer: number | null = null;
     let pingTimer: number | null = null;
     let disposed = false;
+    let everConnected = false;
 
     const connect = () => {
       if (disposed) return;
@@ -282,6 +331,13 @@ export function App() {
 
       ws.onopen = () => {
         setWsConnected(true);
+        // 断线期间可能漏掉消息与列表变更，重连后补拉一次
+        if (everConnected) {
+          loadBootstrap();
+          if (activeConvIdRef.current) loadMessages(activeConvIdRef.current, 'merge');
+        }
+        everConnected = true;
+        if (pingTimer) window.clearInterval(pingTimer);
         pingTimer = window.setInterval(() => {
           if (ws?.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: 'ping' }));
@@ -295,9 +351,7 @@ export function App() {
           if (event === 'message:created') {
             const msg: Message = payload.message;
             if (msg.conversation_id === activeConvIdRef.current) {
-              setMessages((prev) =>
-                prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
-              );
+              setMessages((prev) => mergeMessages(prev, [msg]));
             } else {
               setUnreadCounts((prev) => ({
                 ...prev,
@@ -353,7 +407,7 @@ export function App() {
           }
         }
         if (activeConvIdRef.current) {
-          loadMessages(activeConvIdRef.current);
+          loadMessages(activeConvIdRef.current, 'merge');
         }
       }
     };
@@ -366,7 +420,7 @@ export function App() {
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       ws?.close();
     };
-  }, [authStatus?.authenticated, checkAuth, loadMessages]);
+  }, [authStatus?.authenticated, checkAuth, loadMessages, loadBootstrap]);
 
   // 5. 全局搜索防抖
   useEffect(() => {
@@ -393,6 +447,85 @@ export function App() {
     () => messages.filter((m) => m.type === 'image'),
     [messages]
   );
+
+  // ---------- 待发送附件 ----------
+  const stagedRef = useRef<StagedItem[]>([]);
+  stagedRef.current = staged;
+
+  const handleStage = useCallback((sources: UploadSource[]) => {
+    if (sources.length === 0) return;
+    setStaged((prev) => [...prev, ...sources.map(toStaged)]);
+  }, []);
+
+  const handleRemoveStaged = useCallback((key: string) => {
+    setStaged((prev) => {
+      const target = prev.find((it) => it.key === key);
+      if (target) releaseStaged(target);
+      return prev.filter((it) => it.key !== key);
+    });
+  }, []);
+
+  const handleSendStaged = useCallback(
+    (caption: string) => {
+      const convId = activeConvIdRef.current;
+      const items = stagedRef.current;
+      if (!convId || items.length === 0) return;
+      uploadQueue.enqueue(
+        convId,
+        items.map(({ key: _k, previewUrl: _p, ...src }) => src),
+        caption
+      );
+      items.forEach(releaseStaged);
+      setStaged([]);
+    },
+    [uploadQueue]
+  );
+
+  const handleUploadNow = useCallback(
+    (sources: UploadSource[]) => {
+      const convId = activeConvIdRef.current;
+      if (!convId || sources.length === 0) return;
+      uploadQueue.enqueue(convId, sources);
+    },
+    [uploadQueue]
+  );
+
+  const handleSaveFile = useCallback(
+    (msg: Message) => {
+      saveMessageFile(msg, showToast);
+    },
+    [showToast]
+  );
+
+  // ---------- 接收其他应用「分享到 LanDrop」 ----------
+  useEffect(() => {
+    if (!authStatus?.authenticated || !hasNativeBridge()) return;
+    const accept = (items: SharedItems) => {
+      const files = items.files || [];
+      if (files.length > 0) {
+        setStaged((prev) => [...prev, ...files.map((f) => toStaged(sourceFromNative(f)))]);
+      }
+      if (items.text) {
+        setInjectedText({ text: items.text, nonce: Date.now() });
+      }
+      if (files.length > 0 || items.text) {
+        setMobileShowChat(true);
+        showToast(
+          files.length > 0
+            ? `收到 ${files.length} 个分享的文件，确认对话后点「发送」`
+            : '已把分享的文字填入输入框'
+        );
+      }
+    };
+    LanDropNative.getSharedItems().then(accept).catch(() => {});
+    const sub = LanDropNative.addListener('shareReceived', () => {
+      // 事件数据同时保存在原生侧，统一通过 getSharedItems 取出，避免重复导入
+      LanDropNative.getSharedItems().then(accept).catch(() => {});
+    });
+    return () => {
+      sub.then((h) => h.remove()).catch(() => {});
+    };
+  }, [authStatus?.authenticated, showToast]);
 
   // ---------- 交互处理 ----------
   const handleSelectConversation = (id: string) => {
@@ -457,33 +590,90 @@ export function App() {
 
   const handleSendText = async (text: string) => {
     if (!activeConvId) return;
-    await api.sendTextMessage(activeConvId, text);
-  };
-
-  const handleUploadFiles = async (files: File[], caption: string) => {
-    if (!activeConvId || files.length === 0) return;
-    setUploading({ percent: 0, speed: 0, count: files.length });
-    try {
-      await api.uploadFiles(activeConvId, files, caption, (percent, speed) => {
-        setUploading({ percent, speed, count: files.length });
-      });
-      showToast(`成功发送 ${files.length} 个文件`);
-    } finally {
-      setUploading(null);
+    const convId = activeConvId;
+    const res = await api.sendTextMessage(convId, text);
+    if (res?.message && activeConvIdRef.current === convId) {
+      setMessages((prev) => mergeMessages(prev, [res.message]));
     }
   };
 
-  const handleDeleteMessage = useCallback(async (msg: Message) => {
-    await api.deleteMessage(msg.id);
-    setMessages((prev) => prev.filter((m) => m.id !== msg.id));
-  }, []);
+  const handleDeleteMessage = useCallback(
+    async (msg: Message) => {
+      try {
+        await api.deleteMessage(msg.id);
+        setMessages((prev) => prev.filter((m) => m.id !== msg.id));
+      } catch (err: any) {
+        showToast(err.message || '删除失败');
+      }
+    },
+    [showToast]
+  );
 
   const handleOpenForward = useCallback((msg: Message) => {
     setForwardingMsg(msg);
   }, []);
 
   const handleOpenPreview = useCallback((msg: Message) => {
+    setLightboxGallery(null);
     setLightboxId(msg.id);
+  }, []);
+
+  // ---------- 安卓返回键：逐层关闭弹窗 / 回到列表，最后才退到后台 ----------
+  const backStateRef = useRef<() => boolean>(() => false);
+  backStateRef.current = () => {
+    if (lightboxId) {
+      setLightboxId(null);
+      return true;
+    }
+    if (forwardingMsg) {
+      setForwardingMsg(null);
+      return true;
+    }
+    if (convModalOpen) {
+      setConvModalOpen(false);
+      return true;
+    }
+    if (catModalOpen) {
+      setCatModalOpen(false);
+      return true;
+    }
+    if (connectOpen) {
+      setConnectOpen(false);
+      return true;
+    }
+    if (mediaDrawerOpen) {
+      setMediaDrawerOpen(false);
+      return true;
+    }
+    if (searchQuery) {
+      setSearchQuery('');
+      return true;
+    }
+    if (mobileShowChat && window.matchMedia('(max-width: 767px)').matches) {
+      setMobileShowChat(false);
+      return true;
+    }
+    return false;
+  };
+
+  useEffect(() => {
+    if (!isNativeApp()) return;
+    let handle: { remove: () => Promise<void> } | null = null;
+    let disposed = false;
+    CapApp.addListener('backButton', () => {
+      if (backStateRef.current()) return;
+      // 不直接退出：退到后台，正在进行的上传与连接得以保留
+      CapApp.minimizeApp().catch(() => CapApp.exitApp());
+    })
+      .then((h) => {
+        if (disposed) h.remove();
+        else handle = h;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      handle?.remove();
+    };
   }, []);
 
   const handleForward = async (targetConvId: string) => {
@@ -500,6 +690,8 @@ export function App() {
       showToast(res.message || `本地路径：${res.dir}`);
     }
   };
+
+  const lightboxImages = lightboxGallery || imageMessages;
 
   if (authLoading) {
     return (
@@ -584,11 +776,17 @@ export function App() {
           loadingMore={loadingMore}
           currentDevice={authStatus.device}
           canOpenFolder={canOpenFolder}
-          uploading={uploading}
+          uploadQueue={uploadQueue}
+          staged={staged}
+          injectedText={injectedText}
+          onStage={handleStage}
+          onRemoveStaged={handleRemoveStaged}
+          onSendStaged={handleSendStaged}
+          onUploadNow={handleUploadNow}
+          onSaveFile={handleSaveFile}
           onBackMobile={() => setMobileShowChat(false)}
           onLoadMore={handleLoadMore}
           onSendText={handleSendText}
-          onUploadFiles={handleUploadFiles}
           onDeleteMessage={handleDeleteMessage}
           onForwardMessage={handleOpenForward}
           onPreviewImage={handleOpenPreview}
@@ -607,10 +805,16 @@ export function App() {
       {/* 对话文件库抽屉 */}
       <MediaDrawer
         open={mediaDrawerOpen}
+        conversationId={activeConvId}
         conversationName={activeConversation?.name || ''}
         messages={messages}
         onClose={() => setMediaDrawerOpen(false)}
-        onPreviewImage={(msg) => setLightboxId(msg.id)}
+        onPreviewImage={(msg, gallery) => {
+          setLightboxGallery(gallery.slice().reverse());
+          setLightboxId(msg.id);
+        }}
+        onSave={handleSaveFile}
+        onSaveAll={(msgs) => saveMessageFiles(msgs, showToast)}
       />
 
       {/* 弹窗集合 */}
@@ -655,9 +859,13 @@ export function App() {
       />
 
       <LightboxModal
-        images={imageMessages}
+        images={lightboxImages}
         activeId={lightboxId}
-        onChange={setLightboxId}
+        onChange={(id) => {
+          setLightboxId(id);
+          if (!id) setLightboxGallery(null);
+        }}
+        onSave={handleSaveFile}
       />
 
       {/* 轻量 Toast 提示 */}
