@@ -13,6 +13,32 @@
   - **Linux**：`.AppImage` 与 `.deb` 安装包
   - **Android**：原生 `.apk` 客户端（同时支持手机浏览器免装 App 扫码 + PWA 添加到主屏幕）
 
+## Android 客户端说明
+
+- **传照片**：使用系统照片选择器（Android 11+），按相册多选；文件由原生代码直接从相册流式上传，不经过 WebView 内存，大视频也不会卡死。
+- **逐个发送 + 自动重试**：每个文件单独上传，网络抖动自动重试（服务端按 clientId 去重，不会重复入库）；失败项可在上传列表中手动重试或移除。上传期间保持 Wi-Fi / CPU 唤醒，熄屏不中断。
+- **缩略图**：发送图片 / 视频时附带 480px 缩略图，聊天列表与文件库只加载缩略图；HEIC 等电脑浏览器无法显示的格式也能看到预览。
+- **保存到手机**：点「保存」交给系统下载管理器，图片保存到相册 `Pictures/LanDrop`，视频到 `Movies/LanDrop`，其他文件到 `Download/LanDrop`；文件库支持「全部保存」。
+- **分享到 LanDrop**：在相册、文件管理或其他应用里选择「分享 → 发送到电脑 (LanDrop)」，文件会进入待发送区，确认对话后点发送。
+- **返回键**：逐层关闭预览 / 弹窗 / 回到对话列表，最后退到后台而不是直接退出。
+
+### 固定签名（建议配置）
+
+未配置签名时 CI 使用每次随机生成的 debug 证书，新版 APK 无法覆盖安装旧版。生成一次 keystore 后在仓库 **Settings → Secrets and variables → Actions** 添加：
+
+| Secret | 内容 |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | `base64 -w0 landrop.jks` 的输出 |
+| `ANDROID_KEYSTORE_PASSWORD` | keystore 密码 |
+| `ANDROID_KEY_ALIAS` | key 别名 |
+| `ANDROID_KEY_PASSWORD` | key 密码（与 keystore 相同可省略） |
+
+```bash
+keytool -genkeypair -v -keystore landrop.jks -alias landrop -keyalg RSA -keysize 2048 -validity 36500
+```
+
+配置后 CI 自动改为构建并签名 release 包。keystore 文件请自行妥善备份，不要提交到仓库。
+
 ## 打包与发布
 
 ### 自动三端构建（GitHub Actions）
