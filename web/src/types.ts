@@ -40,6 +40,10 @@ export interface Message {
   file_path: string | null;
   file_size: number;
   mime_type: string | null;
+  thumb_path?: string | null;
+  media_width?: number;
+  media_height?: number;
+  media_duration?: number;
   sender_device_id: string | null;
   sender_name: string;
   sender_type: 'phone' | 'tablet' | 'desktop';
@@ -70,6 +74,8 @@ export interface AuthStatus {
   isHost: boolean;
   authMode: 'trusted' | 'open';
   hostName: string;
+  serverId?: string;
+  canOpenFolder?: boolean;
   token?: string;
   device?: DeviceInfo;
   suggestedDeviceName?: string;
@@ -85,6 +91,7 @@ export interface LanAddress {
 export interface ServerInfo {
   port: number;
   hostName: string;
+  serverId?: string;
   authMode: 'trusted' | 'open';
   pairCode: string;
   storageDir: string;
@@ -102,4 +109,63 @@ export interface ServerStats {
   messageCount: number;
   fileCount: number;
   totalBytes: number;
+}
+
+export interface DiscoveredServer {
+  url: string;
+  ip: string;
+  port: number;
+  serverId?: string;
+  hostName: string;
+  authMode?: string;
+  addresses?: string[];
+}
+
+export interface SaveDirectoryInfo {
+  uri: string | null;
+  displayPath: string;
+  isCustom: boolean;
+  valid: boolean;
+  saveMediaToGallery: boolean;
+  subfolderByConversation: boolean;
+}
+
+export type DownloadStatus = 'queued' | 'downloading' | 'completed' | 'failed' | 'cancelled';
+
+export interface DownloadTask {
+  id: string;
+  messageId: string;
+  fileName: string;
+  mimeType: string;
+  conversationName?: string;
+  totalBytes: number;
+  loadedBytes: number;
+  percent: number;
+  speedBytesPerSec: number;
+  status: DownloadStatus;
+  uri?: string;
+  displayPath?: string;
+  error?: string;
+  startedAt: number;
+  updatedAt: number;
+}
+
+export interface UploadTask {
+  id: string;
+  fileCount: number;
+  currentFileName?: string;
+  loadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  speedBytesPerSec: number;
+  status: 'preparing' | 'uploading' | 'completed' | 'failed' | 'cancelled';
+  error?: string;
+}
+
+export interface NetworkInfo {
+  connected: boolean;
+  isWifi: boolean;
+  isVpn: boolean;
+  localIp: string | null;
+  localIps: string[];
 }

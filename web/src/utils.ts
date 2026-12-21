@@ -1,9 +1,16 @@
 export function formatFileSize(bytes: number): string {
-  if (!bytes || bytes <= 0) return '0 B';
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
   const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
   const val = bytes / Math.pow(1024, i);
   return `${val >= 100 || i === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[i]}`;
+}
+
+export const formatBytes = formatFileSize;
+
+export function formatSpeed(bytesPerSec: number): string {
+  if (!bytesPerSec || !Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '0 B/s';
+  return `${formatFileSize(bytesPerSec)}/s`;
 }
 
 export function formatShortTime(ts?: number): string {
@@ -34,6 +41,8 @@ export function formatShortTime(ts?: number): string {
   return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
 }
 
+export const formatTime = formatShortTime;
+
 export function formatListTime(ts?: number): string {
   if (!ts) return '';
   const d = new Date(ts);
@@ -57,29 +66,97 @@ export function formatListTime(ts?: number): string {
   return `${d.getMonth() + 1}/${d.getDate()}`;
 }
 
-export async function copyToClipboard(text: string): Promise<boolean> {
+export function formatDuration(seconds?: number): string {
+  if (!seconds || !Number.isFinite(seconds) || seconds <= 0) return '0:00';
+  const total = Math.max(0, Math.round(seconds));
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  const secStr = String(secs).padStart(2, '0');
+  if (hours > 0) {
+    return `${hours}:${String(mins).padStart(2, '0')}:${secStr}`;
+  }
+  return `${mins}:${secStr}`;
+}
+
+export function computeAspectRatio(
+  width?: number,
+  height?: number,
+  fallback = 4 / 3
+): number {
+  if (
+    !width ||
+    !height ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
+    return fallback;
+  }
+  const ratio = width / height;
+  return Math.min(1.85, Math.max(0.65, ratio));
+}
+
+export function getFileExt(fileName?: string | null): string {
+  if (!fileName) return '';
+  const clean = fileName.trim();
+  const dotIdx = clean.lastIndexOf('.');
+  if (dotIdx <= 0 || dotIdx === clean.length - 1) return '';
+  return clean.slice(dotIdx + 1).toLowerCase();
+}
+
+export function isMobile(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)) {
+    return true;
+  }
+  return window.innerWidth < 768;
+}
+
+export async function copyText(text: string): Promise<boolean> {
+  if (!text) return false;
   try {
-    if (navigator.clipboard && window.isSecureContext) {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(text);
       return true;
     }
-  } catch (_) {}
-  // 局域网 HTTP 环境回退方案（非常关键，手机/电脑访问 http://192.168.x.x 时 clipboard API 可能受限）
+  } catch {
+    // Fallback below for HTTP LAN origins and Android WebViews
+  }
+
   try {
+    if (typeof document === 'undefined') return false;
     const textarea = document.createElement('textarea');
     textarea.value = text;
+    textarea.setAttribute('readonly', '');
     textarea.style.position = 'fixed';
+    textarea.style.top = '0';
     textarea.style.left = '-9999px';
+    textarea.style.opacity = '0';
+    textarea.style.fontSize = '16px';
     document.body.appendChild(textarea);
+
+    const selection = document.getSelection();
+    const prevRange = selection && selection.rangeCount > 0 ? selection.getRangeAt(0) : null;
+
     textarea.focus();
     textarea.select();
+    textarea.setSelectionRange(0, text.length);
     const ok = document.execCommand('copy');
+
     document.body.removeChild(textarea);
+    if (prevRange && selection) {
+      selection.removeAllRanges();
+      selection.addRange(prevRange);
+    }
     return ok;
   } catch {
     return false;
   }
 }
+
+export const copyToClipboard = copyText;
 
 export const CATEGORY_COLORS = [
   '#10b981', // 翡翠绿

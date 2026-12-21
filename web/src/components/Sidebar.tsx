@@ -1,5 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowDownUp,
   FolderPlus,
   Moon,
   MoreHorizontal,
@@ -7,7 +8,9 @@ import {
   Pin,
   Plus,
   QrCode,
+  RefreshCw,
   Search,
+  Settings,
   Settings2,
   Sun,
   Trash2,
@@ -29,16 +32,29 @@ interface Props {
   searchQuery: string;
   searchResults: SearchResult[];
   darkMode: boolean;
+  wsConnected?: boolean;
+  suppressSafeTop?: boolean;
+  activeTransferCount?: number;
   onToggleDarkMode: () => void;
   onSearchChange: (q: string) => void;
   onSelectConversation: (id: string) => void;
   onSelectCategory: (id: string) => void;
   onOpenConnect: () => void;
+  onOpenSettings?: () => void;
+  onOpenTransfers?: () => void;
+  onReconnect?: () => void;
   onCreateConversation: () => void;
   onEditConversation: (conv: Conversation) => void;
   onTogglePin: (conv: Conversation) => void;
   onDeleteConversation: (conv: Conversation) => void;
   onOpenCategoryManager: () => void;
+}
+
+interface MenuAnchor {
+  conv: Conversation;
+  top: number;
+  right: number;
+  openUpward: boolean;
 }
 
 export const Sidebar: React.FC<Props> = ({
@@ -53,23 +69,44 @@ export const Sidebar: React.FC<Props> = ({
   searchQuery,
   searchResults,
   darkMode,
+  wsConnected = true,
+  suppressSafeTop = false,
+  activeTransferCount = 0,
   onToggleDarkMode,
   onSearchChange,
   onSelectConversation,
   onSelectCategory,
   onOpenConnect,
+  onOpenSettings,
+  onOpenTransfers,
+  onReconnect,
   onCreateConversation,
   onEditConversation,
   onTogglePin,
   onDeleteConversation,
   onOpenCategoryManager,
 }) => {
-  const [menuOpenId, setMenuOpenId] = useState<string | null>(null);
+  const [menuAnchor, setMenuAnchor] = useState<MenuAnchor | null>(null);
 
   const onlineCount = useMemo(
     () => devices.filter((d) => d.online).length,
     [devices]
   );
+
+  // 键盘 Esc 或窗口缩放时关闭菜单
+  useEffect(() => {
+    if (!menuAnchor) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuAnchor(null);
+    };
+    const handleResize = () => setMenuAnchor(null);
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('resize', handleResize);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('resize', handleResize);
+    };
+  }, [menuAnchor]);
 
   const filteredConversations = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -102,88 +139,160 @@ export const Sidebar: React.FC<Props> = ({
     return m.content.replace(/\n/g, ' ');
   };
 
+  const openConversationMenu = (e: React.MouseEvent<HTMLButtonElement>, conv: Conversation) => {
+    e.stopPropagation();
+    if (menuAnchor?.conv.id === conv.id) {
+      setMenuAnchor(null);
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const menuHeight = 148;
+    const openUpward = rect.bottom + menuHeight > window.innerHeight - 12;
+    const top = openUpward ? Math.max(12, rect.top - menuHeight - 6) : rect.bottom + 6;
+    const right = Math.max(8, window.innerWidth - rect.right);
+    setMenuAnchor({ conv, top, right, openUpward });
+  };
+
+  const isConnected = wsConnected !== false;
+  const hasActiveTransfers = activeTransferCount > 0;
+
   return (
     <aside
       className="h-full flex flex-col bg-slate-50 border-r border-slate-200/80 select-none"
-      onClick={() => menuOpenId && setMenuOpenId(null)}
+      onClick={() => menuAnchor && setMenuAnchor(null)}
     >
       {/* 顶部控制台栏 */}
-      <div className="px-4 pt-3.5 pb-3 bg-white border-b border-slate-200/70">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-emerald-500 to-teal-600 flex items-center justify-center text-white shadow-sm shrink-0">
-              <Zap className="w-5 h-5 fill-white" />
+      <div className={`bg-white border-b border-slate-200/70 ${suppressSafeTop ? '' : 'safe-top'}`}>
+        <div className="px-3 sm:px-4 pt-3 pb-3">
+          <div className="flex items-center justify-between gap-1.5">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-emerald-500 to-teal-600 flex items-center justify-center text-white shadow-sm shrink-0">
+                <Zap className="w-5 h-5 fill-white" />
+              </div>
+              <div className="min-w-0">
+                <div className="font-bold text-slate-900 text-sm truncate flex items-center gap-1.5">
+                  LanDrop
+                  <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200/60">
+                    PRO
+                  </span>
+                </div>
+                {isConnected ? (
+                  <div className="text-[11px] text-slate-500 truncate flex items-center gap-1.5 mt-0.5">
+                    <span className="inline-block w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+                    <span className="truncate">{currentDevice?.name || hostName}</span>
+                    <span className="text-slate-300 shrink-0">·</span>
+                    <span className="text-emerald-600 font-medium shrink-0">
+                      {onlineCount} 台在线
+                    </span>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onReconnect?.();
+                    }}
+                    className="text-[11px] text-amber-600 hover:underline truncate flex items-center gap-1 mt-0.5 cursor-pointer"
+                    title="点击重新连接主机"
+                  >
+                    <span className="inline-block w-2 h-2 rounded-full bg-amber-500 shrink-0" />
+                    <span className="truncate font-medium">连接已断开 · 点击重连</span>
+                    <RefreshCw className="w-3 h-3 shrink-0" />
+                  </button>
+                )}
+              </div>
             </div>
-            <div className="min-w-0">
-              <div className="font-bold text-slate-900 text-sm truncate flex items-center gap-1.5">
-                LanDrop
-                <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200/60">
-                  PRO
-                </span>
-              </div>
-              <div className="text-[11px] text-slate-500 truncate flex items-center gap-1.5 mt-0.5">
-                <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                <span className="truncate">{currentDevice?.name || hostName}</span>
-                <span className="text-slate-300">·</span>
-                <span className="text-emerald-600 font-medium shrink-0">
-                  {onlineCount} 台在线
-                </span>
-              </div>
+
+            <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+              {(hasActiveTransfers || onOpenTransfers) && (
+                <button
+                  type="button"
+                  onClick={() => onOpenTransfers?.()}
+                  title={hasActiveTransfers ? `传输队列（${activeTransferCount} 进行中）` : '传输队列'}
+                  className={`min-w-[36px] min-h-[36px] flex items-center justify-center gap-1 rounded-xl text-xs font-medium transition-colors cursor-pointer ${
+                    hasActiveTransfers
+                      ? 'px-2.5 bg-emerald-500 hover:bg-emerald-600 text-white shadow-xs'
+                      : 'p-2 hover:bg-slate-100 text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <ArrowDownUp className="w-4 h-4 shrink-0" />
+                  {hasActiveTransfers && (
+                    <span className="tabular-nums font-semibold">{activeTransferCount}</span>
+                  )}
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={onOpenConnect}
+                title="局域网扫码连接与设备管理"
+                className="min-w-[36px] min-h-[36px] flex items-center justify-center gap-1.5 px-2 sm:px-2.5 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-medium transition-colors cursor-pointer"
+              >
+                <QrCode className="w-4 h-4 shrink-0" />
+                <span className="hidden sm:inline">设备</span>
+              </button>
+
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  title="保存目录与偏好设置"
+                  className="min-w-[36px] min-h-[36px] flex items-center justify-center p-2 rounded-xl hover:bg-slate-100 text-slate-600 hover:text-slate-900 transition-colors cursor-pointer"
+                >
+                  <Settings className="w-4 h-4" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={onToggleDarkMode}
+                title={darkMode ? '切换浅色模式' : '切换深色模式'}
+                className="min-w-[36px] min-h-[36px] flex items-center justify-center p-2 rounded-xl hover:bg-slate-100 text-slate-600 hover:text-slate-900 transition-colors cursor-pointer"
+              >
+                {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              </button>
+
+              <button
+                type="button"
+                onClick={onCreateConversation}
+                title="新建对话"
+                className="min-w-[36px] min-h-[36px] flex items-center justify-center p-2 rounded-xl hover:bg-slate-100 text-slate-600 hover:text-slate-900 transition-colors cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+              </button>
             </div>
           </div>
 
-          <div className="flex items-center gap-1 shrink-0">
-            <button
-              onClick={onOpenConnect}
-              title="局域网扫码连接与设备管理"
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-medium transition cursor-pointer"
-            >
-              <QrCode className="w-4 h-4" />
-              <span className="hidden sm:inline">设备</span>
-            </button>
-            <button
-              onClick={onToggleDarkMode}
-              title={darkMode ? '切换浅色模式' : '切换深色模式'}
-              className="p-2 rounded-xl hover:bg-slate-100 text-slate-600 hover:text-slate-900 transition cursor-pointer"
-            >
-              {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-            </button>
-            <button
-              onClick={onCreateConversation}
-              title="新建对话"
-              className="p-2 rounded-xl hover:bg-slate-100 text-slate-600 hover:text-slate-900 transition cursor-pointer"
-            >
-              <Plus className="w-4 h-4" />
-            </button>
+          {/* 搜索框 */}
+          <div className="mt-3 relative">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => onSearchChange(e.target.value)}
+              placeholder="搜索对话、文字或文件名..."
+              className="w-full pl-9 pr-8 py-2 rounded-xl bg-slate-100/90 hover:bg-slate-100 focus:bg-white border border-transparent focus:border-emerald-400 outline-none text-xs text-slate-800 placeholder:text-slate-400 transition-colors"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => onSearchChange('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
-        </div>
-
-        {/* 搜索框 */}
-        <div className="mt-3 relative">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="搜索对话、文字或文件名..."
-            className="w-full pl-9 pr-8 py-2 rounded-xl bg-slate-100/90 hover:bg-slate-100 focus:bg-white border border-transparent focus:border-emerald-400 outline-none text-xs text-slate-800 placeholder:text-slate-400 transition"
-          />
-          {searchQuery && (
-            <button
-              onClick={() => onSearchChange('')}
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          )}
         </div>
       </div>
 
       {/* 分类标签筛选栏 */}
       <div className="px-3 py-2 bg-white/80 border-b border-slate-200/70 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
         <button
+          type="button"
+          data-active-pill={selectedCategoryId === 'all' ? 'true' : undefined}
           onClick={() => onSelectCategory('all')}
-          className={`px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap transition cursor-pointer ${
+          className={`px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
             selectedCategoryId === 'all'
               ? 'bg-slate-900 text-white shadow-xs'
               : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70'
@@ -196,9 +305,11 @@ export const Sidebar: React.FC<Props> = ({
           const active = selectedCategoryId === cat.id;
           return (
             <button
+              type="button"
               key={cat.id}
+              data-active-pill={active ? 'true' : undefined}
               onClick={() => onSelectCategory(cat.id)}
-              className={`px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap flex items-center gap-1.5 transition cursor-pointer ${
+              className={`px-2.5 py-1 rounded-lg text-xs font-medium whitespace-nowrap flex items-center gap-1.5 transition-colors cursor-pointer ${
                 active
                   ? 'bg-slate-900 text-white shadow-xs'
                   : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70'
@@ -214,22 +325,27 @@ export const Sidebar: React.FC<Props> = ({
         })}
 
         <button
+          type="button"
           onClick={onOpenCategoryManager}
           title="管理分类"
-          className="px-2 py-1 rounded-lg text-xs text-slate-500 hover:text-slate-800 hover:bg-slate-100 whitespace-nowrap flex items-center gap-1 transition shrink-0 cursor-pointer"
+          className="px-2 py-1 rounded-lg text-xs text-slate-500 hover:text-slate-800 hover:bg-slate-100 whitespace-nowrap flex items-center gap-1 transition-colors shrink-0 cursor-pointer"
         >
           <Settings2 className="w-3.5 h-3.5" />
         </button>
       </div>
 
       {/* 对话列表 & 全局消息搜索结果 */}
-      <div className="flex-1 overflow-y-auto px-2 py-2 space-y-1">
+      <div
+        className="flex-1 overflow-y-auto px-2 py-2 space-y-1"
+        onScroll={() => menuAnchor && setMenuAnchor(null)}
+      >
         {filteredConversations.length === 0 && searchResults.length === 0 ? (
           <div className="text-center py-12 px-4">
             <div className="text-sm text-slate-400 mb-3">当前分类下还没有对话</div>
             <button
+              type="button"
               onClick={onCreateConversation}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-medium shadow-xs transition cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-xs font-medium shadow-xs transition-colors cursor-pointer"
             >
               <FolderPlus className="w-3.5 h-3.5" />
               新建一个对话
@@ -243,15 +359,15 @@ export const Sidebar: React.FC<Props> = ({
               <div
                 key={conv.id}
                 onClick={() => onSelectConversation(conv.id)}
-                className={`group relative flex items-center gap-3 px-3 py-2.5 rounded-2xl cursor-pointer transition ${
+                className={`group relative flex items-center gap-3 px-3 py-2.5 rounded-2xl cursor-pointer transition-colors ${
                   isActive
                     ? 'bg-emerald-500/10 ring-1 ring-emerald-500/25'
-                    : 'hover:bg-white hover:shadow-xs'
+                    : 'hover:bg-white'
                 }`}
               >
                 {/* 图标头像 */}
                 <div
-                  className={`relative w-11 h-11 rounded-2xl flex items-center justify-center text-xl shrink-0 transition ${
+                  className={`relative w-11 h-11 rounded-2xl flex items-center justify-center text-xl shrink-0 transition-colors ${
                     isActive
                       ? 'bg-white shadow-xs'
                       : 'bg-white border border-slate-200/70'
@@ -305,55 +421,13 @@ export const Sidebar: React.FC<Props> = ({
 
                 {/* 更多操作按钮（移动端常驻可见，避免 hover 点不到） */}
                 <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setMenuOpenId(menuOpenId === conv.id ? null : conv.id);
-                  }}
-                  className="opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 p-2 rounded-xl hover:bg-slate-200/70 active:bg-slate-200 text-slate-500 transition shrink-0 cursor-pointer"
+                  type="button"
+                  onClick={(e) => openConversationMenu(e, conv)}
+                  className="opacity-100 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 min-w-[36px] min-h-[36px] flex items-center justify-center p-2 rounded-xl hover:bg-slate-200/70 active:bg-slate-200 text-slate-500 transition-colors shrink-0 cursor-pointer"
                   title="对话选项"
                 >
                   <MoreHorizontal className="w-4 h-4" />
                 </button>
-
-                {/* 下拉菜单 */}
-                {menuOpenId === conv.id && (
-                  <div
-                    onClick={(e) => e.stopPropagation()}
-                    className="absolute right-2 top-12 z-30 w-36 bg-white rounded-xl shadow-lg border border-slate-200/80 py-1 text-xs text-slate-700"
-                  >
-                    <button
-                      onClick={() => {
-                        setMenuOpenId(null);
-                        onEditConversation(conv);
-                      }}
-                      className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
-                    >
-                      <Pencil className="w-3.5 h-3.5 text-slate-400" />
-                      编辑名称/分类
-                    </button>
-                    <button
-                      onClick={() => {
-                        setMenuOpenId(null);
-                        onTogglePin(conv);
-                      }}
-                      className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
-                    >
-                      <Pin className="w-3.5 h-3.5 text-slate-400" />
-                      {conv.pinned ? '取消置顶' : '置顶对话'}
-                    </button>
-                    <div className="my-1 border-t border-slate-100" />
-                    <button
-                      onClick={() => {
-                        setMenuOpenId(null);
-                        onDeleteConversation(conv);
-                      }}
-                      className="w-full px-3 py-2 text-left hover:bg-rose-50 text-rose-600 flex items-center gap-2 cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      删除对话
-                    </button>
-                  </div>
-                )}
               </div>
             );
           })
@@ -368,9 +442,10 @@ export const Sidebar: React.FC<Props> = ({
             <div className="space-y-1">
               {searchResults.map((item) => (
                 <button
+                  type="button"
                   key={item.id}
                   onClick={() => onSelectConversation(item.conversation_id)}
-                  className="w-full text-left px-3 py-2 rounded-xl hover:bg-white transition cursor-pointer"
+                  className="w-full text-left px-3 py-2 rounded-xl hover:bg-white transition-colors cursor-pointer"
                 >
                   <div className="flex items-center justify-between text-[11px] text-slate-500">
                     <span className="font-medium text-slate-700 truncate">
@@ -389,15 +464,145 @@ export const Sidebar: React.FC<Props> = ({
       </div>
 
       {/* 底部新建对话快捷条 */}
-      <div className="p-2.5 border-t border-slate-200/70 bg-white">
-        <button
-          onClick={onCreateConversation}
-          className="w-full py-2 rounded-xl border border-dashed border-slate-300 hover:border-emerald-400 hover:bg-emerald-50/60 text-slate-600 hover:text-emerald-700 text-xs font-medium flex items-center justify-center gap-1.5 transition cursor-pointer"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          新建分类对话
-        </button>
+      <div className="border-t border-slate-200/70 bg-white safe-bottom">
+        <div className="p-2.5">
+          <button
+            type="button"
+            onClick={onCreateConversation}
+            className="w-full py-2.5 rounded-xl border border-dashed border-slate-300 hover:border-emerald-400 hover:bg-emerald-50/60 text-slate-600 hover:text-emerald-700 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            新建分类对话
+          </button>
+        </div>
       </div>
+
+      {/* 对话操作菜单：移动端使用固定底部 Action Sheet（永不裁切），桌面端使用智能定位 fixed 浮层 */}
+      {menuAnchor && (
+        <>
+          {/* 移动端底部操作表 */}
+          <div
+            className="fixed inset-0 z-50 bg-slate-900/45 flex items-end sm:hidden"
+            onClick={(e) => {
+              e.stopPropagation();
+              setMenuAnchor(null);
+            }}
+          >
+            <div
+              className="w-full bg-white rounded-t-2xl shadow-2xl border-t border-slate-200 safe-bottom"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="px-4 pt-3.5 pb-2.5 border-b border-slate-100 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-lg shrink-0">{menuAnchor.conv.icon || '💬'}</span>
+                  <span className="text-sm font-semibold text-slate-900 truncate">
+                    {menuAnchor.conv.name}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMenuAnchor(null)}
+                  className="min-w-[36px] min-h-[36px] flex items-center justify-center rounded-xl text-slate-400 hover:bg-slate-100 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="p-2 space-y-1 text-sm text-slate-700">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = menuAnchor.conv;
+                    setMenuAnchor(null);
+                    onEditConversation(target);
+                  }}
+                  className="w-full px-3.5 py-3 rounded-xl text-left hover:bg-slate-50 active:bg-slate-100 flex items-center gap-3 transition-colors cursor-pointer"
+                >
+                  <Pencil className="w-4 h-4 text-slate-400 shrink-0" />
+                  编辑名称/分类
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = menuAnchor.conv;
+                    setMenuAnchor(null);
+                    onTogglePin(target);
+                  }}
+                  className="w-full px-3.5 py-3 rounded-xl text-left hover:bg-slate-50 active:bg-slate-100 flex items-center gap-3 transition-colors cursor-pointer"
+                >
+                  <Pin className="w-4 h-4 text-slate-400 shrink-0" />
+                  {menuAnchor.conv.pinned ? '取消置顶' : '置顶对话'}
+                </button>
+                <div className="my-1 border-t border-slate-100" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = menuAnchor.conv;
+                    setMenuAnchor(null);
+                    onDeleteConversation(target);
+                  }}
+                  className="w-full px-3.5 py-3 rounded-xl text-left hover:bg-rose-50 active:bg-rose-100 text-rose-600 flex items-center gap-3 transition-colors cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4 shrink-0" />
+                  删除对话
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* 桌面端智能定位弹出菜单（脱离 overflow-y-auto 容器避免底部截断） */}
+          <div
+            className="hidden sm:block fixed inset-0 z-50"
+            onClick={(e) => {
+              e.stopPropagation();
+              setMenuAnchor(null);
+            }}
+          >
+            <div
+              style={{ top: menuAnchor.top, right: menuAnchor.right }}
+              onClick={(e) => e.stopPropagation()}
+              className="fixed z-50 w-40 bg-white rounded-xl shadow-xl border border-slate-200/80 py-1 text-xs text-slate-700"
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  const target = menuAnchor.conv;
+                  setMenuAnchor(null);
+                  onEditConversation(target);
+                }}
+                className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2 transition-colors cursor-pointer"
+              >
+                <Pencil className="w-3.5 h-3.5 text-slate-400" />
+                编辑名称/分类
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = menuAnchor.conv;
+                  setMenuAnchor(null);
+                  onTogglePin(target);
+                }}
+                className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2 transition-colors cursor-pointer"
+              >
+                <Pin className="w-3.5 h-3.5 text-slate-400" />
+                {menuAnchor.conv.pinned ? '取消置顶' : '置顶对话'}
+              </button>
+              <div className="my-1 border-t border-slate-100" />
+              <button
+                type="button"
+                onClick={() => {
+                  const target = menuAnchor.conv;
+                  setMenuAnchor(null);
+                  onDeleteConversation(target);
+                }}
+                className="w-full px-3 py-2 text-left hover:bg-rose-50 text-rose-600 flex items-center gap-2 transition-colors cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                删除对话
+              </button>
+            </div>
+          </div>
+        </>
+      )}
     </aside>
   );
 };

@@ -5,7 +5,6 @@
   body,
   #root {
     height: 100%;
-    height: 100dvh;
     width: 100%;
     max-width: 100vw;
     overflow: hidden;
@@ -14,6 +13,12 @@
     -webkit-tap-highlight-color: transparent;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB",
       "Microsoft YaHei", "Helvetica Neue", Helvetica, Arial, sans-serif;
+  }
+
+  button,
+  a,
+  [role="button"] {
+    -webkit-tap-highlight-color: transparent;
   }
 }
 
@@ -26,16 +31,102 @@
   scrollbar-width: none;
 }
 
+/* 移动端安全区适配（保留 Tailwind 内边距叠加） */
+.safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+.safe-top.py-2,
+.safe-top.pt-2,
+.safe-top.p-2 {
+  padding-top: calc(env(safe-area-inset-top, 0px) + 0.5rem);
+}
+.safe-top.py-2\.5,
+.safe-top.pt-2\.5,
+.safe-top.p-2\.5 {
+  padding-top: calc(env(safe-area-inset-top, 0px) + 0.625rem);
+}
+.safe-top.py-3,
+.safe-top.pt-3,
+.safe-top.p-3 {
+  padding-top: calc(env(safe-area-inset-top, 0px) + 0.75rem);
+}
+.safe-top.py-4,
+.safe-top.pt-4,
+.safe-top.p-4 {
+  padding-top: calc(env(safe-area-inset-top, 0px) + 1rem);
+}
+.safe-top.py-5,
+.safe-top.pt-5,
+.safe-top.p-5 {
+  padding-top: calc(env(safe-area-inset-top, 0px) + 1.25rem);
+}
+.safe-top.py-6,
+.safe-top.pt-6,
+.safe-top.p-6 {
+  padding-top: calc(env(safe-area-inset-top, 0px) + 1.5rem);
+}
+
+.safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+.safe-bottom.pb-2,
+.safe-bottom.py-2,
+.safe-bottom.p-2 {
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 0.5rem);
+}
+.safe-bottom.pb-2\.5,
+.safe-bottom.py-2\.5,
+.safe-bottom.p-2\.5 {
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 0.625rem);
+}
+.safe-bottom.pb-3,
+.safe-bottom.py-3,
+.safe-bottom.p-3 {
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 0.75rem);
+}
+.safe-bottom.pb-4,
+.safe-bottom.py-4,
+.safe-bottom.p-4 {
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 1rem);
+}
+.safe-bottom.pb-5,
+.safe-bottom.py-5,
+.safe-bottom.p-5 {
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 1.25rem);
+}
+.safe-bottom.pb-6,
+.safe-bottom.py-6,
+.safe-bottom.p-6 {
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 1.5rem);
+}
+
+/* Android 长聊天列表快速滚动优化 */
+.msg-item-cv {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 180px;
+}
+
 /* 轻量高性能深色模式（不使用整页 filter:invert，避免 Android WebView 卡死） */
+html.dark {
+  color-scheme: dark;
+}
 html.dark body {
   background-color: #0f172a;
   color: #e2e8f0;
 }
+
 html.dark .bg-white,
 html.dark .bg-white\/95,
+html.dark .bg-white\/90,
 html.dark .bg-white\/80 {
   background-color: #1e293b !important;
 }
+
+/* 保护开关滑块在深色模式下保持纯白高对比度 */
+html.dark .toggle-knob {
+  background-color: #ffffff !important;
+}
+
 html.dark .bg-slate-50,
 html.dark .bg-slate-50\/70,
 html.dark .bg-slate-100,
@@ -43,11 +134,71 @@ html.dark .bg-slate-100\/90,
 html.dark .bg-\[\#f4f5f7\] {
   background-color: #0f172a !important;
 }
+html.dark .bg-slate-50\/90 {
+  background-color: rgba(30, 41, 59, 0.92) !important;
+}
+
+html.dark .bg-slate-200,
+html.dark .bg-slate-200\/60,
+html.dark .bg-slate-200\/70,
+html.dark .bg-slate-200\/80 {
+  background-color: rgba(51, 65, 85, 0.75) !important;
+}
+html.dark .bg-slate-200\/90 {
+  background-color: rgba(51, 65, 85, 0.85) !important;
+}
+html.dark .bg-slate-300 {
+  background-color: #475569 !important;
+}
+
+/* 选中态分类胶囊 / 深色激活项在暗色模式下保持高对比度 */
+html.dark [data-active-pill="true"] {
+  background-color: #10b981 !important;
+  color: #ffffff !important;
+  border-color: #10b981 !important;
+}
+html.dark [data-active-pill="true"]:hover {
+  background-color: #059669 !important;
+}
+
+/* 语义浅底色暗黑适配 */
 html.dark .bg-\[\#d9f7e6\] {
   background-color: #064e3b !important;
   border-color: #065f46 !important;
   color: #ecfdf5 !important;
 }
+html.dark .bg-emerald-50,
+html.dark .bg-emerald-50\/60,
+html.dark .bg-emerald-50\/40 {
+  background-color: rgba(16, 185, 129, 0.14) !important;
+}
+html.dark .bg-emerald-50\/70 {
+  background-color: rgba(16, 185, 129, 0.16) !important;
+}
+html.dark .bg-emerald-100 {
+  background-color: rgba(16, 185, 129, 0.22) !important;
+}
+html.dark .bg-emerald-200\/80 {
+  background-color: rgba(16, 185, 129, 0.28) !important;
+}
+html.dark .bg-rose-50 {
+  background-color: rgba(244, 63, 94, 0.14) !important;
+}
+html.dark .bg-rose-100 {
+  background-color: rgba(244, 63, 94, 0.22) !important;
+}
+html.dark .bg-amber-50 {
+  background-color: rgba(245, 158, 11, 0.14) !important;
+}
+html.dark .bg-amber-100 {
+  background-color: rgba(245, 158, 11, 0.22) !important;
+}
+html.dark .bg-blue-50,
+html.dark .bg-blue-100 {
+  background-color: rgba(59, 130, 246, 0.18) !important;
+}
+
+/* 文本颜色暗黑适配 */
 html.dark .text-slate-900,
 html.dark .text-slate-800,
 html.dark .text-slate-700 {
@@ -57,11 +208,120 @@ html.dark .text-slate-600,
 html.dark .text-slate-500 {
   color: #94a3b8 !important;
 }
+html.dark .text-emerald-950,
+html.dark .text-emerald-900 {
+  color: #a7f3d0 !important;
+}
+html.dark .text-emerald-800,
+html.dark .text-emerald-700 {
+  color: #6ee7b7 !important;
+}
+html.dark .text-rose-600 {
+  color: #fb7185 !important;
+}
+html.dark .text-rose-700 {
+  color: #fda4af !important;
+}
+html.dark .text-amber-700,
+html.dark .text-amber-600 {
+  color: #fbbf24 !important;
+}
+html.dark .text-amber-800,
+html.dark .text-amber-900 {
+  color: #fde68a !important;
+}
+html.dark .text-amber-950 {
+  color: #fef3c7 !important;
+}
+html.dark .text-blue-700 {
+  color: #93c5fd !important;
+}
+
+/* 边框与分割线颜色暗黑适配 */
+html.dark .border-slate-300,
 html.dark .border-slate-200,
+html.dark .border-slate-200\/90,
 html.dark .border-slate-200\/80,
 html.dark .border-slate-200\/70,
-html.dark .border-slate-100 {
+html.dark .border-slate-200\/60,
+html.dark .border-slate-100,
+html.dark .divide-slate-100 > :not(:last-child) {
   border-color: #334155 !important;
+}
+html.dark .border-emerald-200,
+html.dark .border-emerald-200\/80,
+html.dark .border-emerald-200\/70,
+html.dark .border-emerald-200\/60 {
+  border-color: rgba(16, 185, 129, 0.3) !important;
+}
+html.dark .border-rose-100,
+html.dark .border-rose-200 {
+  border-color: rgba(244, 63, 94, 0.3) !important;
+}
+html.dark .border-amber-200,
+html.dark .border-amber-200\/80,
+html.dark .border-amber-300 {
+  border-color: rgba(245, 158, 11, 0.35) !important;
+}
+
+/* Hover / Focus / Active 状态暗黑适配 */
+html.dark .hover\:bg-white:hover,
+html.dark .hover\:bg-slate-100:hover,
+html.dark .hover\:bg-slate-100\/90:hover {
+  background-color: #1e293b !important;
+}
+html.dark .hover\:bg-slate-50:hover {
+  background-color: rgba(30, 41, 59, 0.7) !important;
+}
+html.dark .hover\:bg-slate-200:hover,
+html.dark .hover\:bg-slate-200\/80:hover,
+html.dark .hover\:bg-slate-200\/70:hover,
+html.dark .hover\:bg-slate-200\/60:hover,
+html.dark .active\:bg-slate-100:active,
+html.dark .active\:bg-slate-200:active,
+html.dark .active\:bg-slate-200\/70:active {
+  background-color: rgba(51, 65, 85, 0.85) !important;
+}
+html.dark .hover\:bg-emerald-50:hover,
+html.dark .hover\:bg-emerald-50\/60:hover,
+html.dark .hover\:bg-emerald-50\/40:hover {
+  background-color: rgba(16, 185, 129, 0.16) !important;
+}
+html.dark .hover\:bg-emerald-100:hover,
+html.dark .active\:bg-emerald-100\/70:active {
+  background-color: rgba(16, 185, 129, 0.26) !important;
+}
+html.dark .active\:bg-emerald-200\/70:active {
+  background-color: rgba(16, 185, 129, 0.32) !important;
+}
+html.dark .hover\:bg-rose-50:hover,
+html.dark .hover\:bg-rose-100:hover,
+html.dark .active\:bg-rose-100:active {
+  background-color: rgba(244, 63, 94, 0.2) !important;
+}
+html.dark .hover\:bg-amber-100:hover,
+html.dark .hover\:bg-amber-100\/70:hover {
+  background-color: rgba(245, 158, 11, 0.24) !important;
+}
+html.dark .active\:bg-amber-200\/70:active {
+  background-color: rgba(245, 158, 11, 0.32) !important;
+}
+html.dark .hover\:bg-blue-50:hover {
+  background-color: rgba(59, 130, 246, 0.18) !important;
+}
+html.dark .active\:bg-blue-100\/70:active {
+  background-color: rgba(59, 130, 246, 0.24) !important;
+}
+html.dark .focus\:bg-white:focus {
+  background-color: #1e293b !important;
+}
+html.dark .hover\:text-slate-900:hover,
+html.dark .hover\:text-slate-800:hover {
+  color: #f8fafc !important;
+}
+html.dark .hover\:text-emerald-700:hover,
+html.dark .hover\:text-emerald-600:hover {
+  color: #34d399 !important;
 }
 
 /* 精致细滚动条 */
@@ -79,8 +339,9 @@ html.dark .border-slate-100 {
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(100, 116, 139, 0.55);
 }
-
-/* 移动端安全区兜底 */
-.safe-bottom {
-  padding-bottom: max(0.625rem, env(safe-area-inset-bottom));
+html.dark ::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.45);
+}
+html.dark ::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.65);
 }

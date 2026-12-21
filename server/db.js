@@ -6,24 +6,37 @@ const { DatabaseSync } = require('node:sqlite');
 const { v4: uuidv4 } = require('uuid');
 
 function generatePairCode() {
-  return String(crypto.randomInt(100000, 999999));
+  return String(crypto.randomInt(100000, 1000000));
 }
 
 function generateToken() {
   return crypto.randomBytes(24).toString('hex');
 }
 
+function createCodedError(code, message, status = 400) {
+  const err = new Error(message);
+  err.code = code;
+  err.status = status;
+  return err;
+}
+
 class LanDropDB {
   constructor(dataDir) {
     this.dataDir = dataDir;
     this.filesDir = path.join(dataDir, 'files');
+    this.thumbsDir = path.join(dataDir, 'thumbs');
     fs.mkdirSync(this.dataDir, { recursive: true });
     fs.mkdirSync(this.filesDir, { recursive: true });
+    fs.mkdirSync(this.thumbsDir, { recursive: true });
 
     this.dbPath = path.join(this.dataDir, 'landrop.db');
     this.db = new DatabaseSync(this.dbPath);
     this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA synchronous = NORMAL;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA foreign_keys = ON;');
+
+    this._settingsCache = null;
 
     this._initSchema();
     this._seedDefaults();
@@ -65,15 +78,16 @@ class LanDropDB {
         file_path TEXT,
         file_size INTEGER DEFAULT 0,
         mime_type TEXT,
+        thumb_path TEXT,
+        media_width INTEGER DEFAULT 0,
+        media_height INTEGER DEFAULT 0,
+        media_duration REAL DEFAULT 0,
         sender_device_id TEXT,
         sender_name TEXT NOT NULL DEFAULT '本机电脑',
         sender_type TEXT NOT NULL DEFAULT 'desktop',
         created_at INTEGER NOT NULL,
         FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
       );
-
-      CREATE INDEX IF NOT EXISTS idx_messages_conv_time
-        ON messages(conversation_id, created_at DESC);
 
       CREATE TABLE IF NOT EXISTS devices (
         id TEXT PRIMARY KEY,
@@ -88,6 +102,37 @@ class LanDropDB {
         created_at INTEGER NOT NULL
       );
     `);
+
+    // 向后兼容迁移：为老库补齐媒体元数据与缩略图列
+    const existingCols = new Set(
+      this.db
+        .prepare('PRAGMA table_info(messages)')
+        .all()
+        .map((c) => c.name)
+    );
+    if (!existingCols.has('thumb_path')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN thumb_path TEXT;');
+    }
+    if (!existingCols.has('media_width')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN media_width INTEGER DEFAULT 0;');
+    }
+    if (!existingCols.has('media_height')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN media_height INTEGER DEFAULT 0;');
+    }
+    if (!existingCols.has('media_duration')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN media_duration REAL DEFAULT 0;');
+    }
+
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_messages_conv_time
+        ON messages(conversation_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_messages_file_path
+        ON messages(file_path);
+      CREATE INDEX IF NOT EXISTS idx_messages_thumb_path
+        ON messages(thumb_path);
+      CREATE INDEX IF NOT EXISTS idx_messages_conv_type_time
+        ON messages(conversation_id, type, created_at DESC);
+    `);
   }
 
   _seedDefaults() {
@@ -100,6 +145,7 @@ class LanDropDB {
         .run(key, String(value));
     };
 
+    ensureSetting('server_id', uuidv4());
     ensureSetting('host_name', defaultHostName);
     ensureSetting('auth_mode', 'trusted'); // 'trusted' | 'open'
     ensureSetting('pair_code', generatePairCode());
@@ -183,35 +229,125 @@ class LanDropDB {
     }
   }
 
+  _invalidateSettingsCache() {
+    this._settingsCache = null;
+  }
+
+  _safeUnlink(relPath, baseDir) {
+    if (!relPath) return;
+    try {
+      const root = path.resolve(baseDir);
+      const fullPath = path.resolve(root, relPath);
+      if (!fullPath.startsWith(root + path.sep)) return;
+      if (fs.existsSync(fullPath)) {
+        fs.unlinkSync(fullPath);
+      }
+    } catch (_) {
+      // 容错（如 Windows EBUSY 或已被删除）
+    }
+  }
+
+  _removeDirIfEmpty(dirPath) {
+    try {
+      const root = path.resolve(this.filesDir);
+      const resolved = path.resolve(dirPath);
+      if (!resolved.startsWith(root + path.sep)) return;
+      if (!fs.existsSync(resolved)) return;
+      const entries = fs.readdirSync(resolved);
+      if (entries.length === 0) {
+        fs.rmSync(resolved, { recursive: true, force: true });
+      }
+    } catch (_) {}
+  }
+
+  _assertCategoryExists(categoryId) {
+    if (categoryId === null || categoryId === undefined || categoryId === '') {
+      return null;
+    }
+    const found = this.db
+      .prepare('SELECT id FROM categories WHERE id = ?')
+      .get(String(categoryId));
+    if (!found) {
+      throw createCodedError('INVALID_CATEGORY', '指定的分类不存在', 400);
+    }
+    return found.id;
+  }
+
   // ---------- Settings ----------
   getSettings() {
+    if (this._settingsCache) {
+      return { ...this._settingsCache };
+    }
     const rows = this.db.prepare('SELECT key, value FROM settings').all();
     const map = {};
     for (const r of rows) map[r.key] = r.value;
-    return {
+
+    let serverId = map.server_id;
+    if (!serverId) {
+      serverId = uuidv4();
+      this.db
+        .prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)')
+        .run('server_id', serverId);
+    }
+
+    const result = {
+      serverId,
       hostName: map.host_name || os.hostname(),
       authMode: map.auth_mode || 'trusted',
       pairCode: map.pair_code || generatePairCode(),
       storageDir: this.filesDir,
     };
+    this._settingsCache = result;
+    return { ...result };
   }
 
-  updateSettings({ hostName, authMode, regeneratePairCode }) {
-    const upsert = this.db.prepare(
-      'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
-    );
+  setHostName(hostName) {
+    const clean = String(hostName || '').trim().slice(0, 40);
+    if (!clean) return this.getSettings();
+    this.db
+      .prepare(
+        'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+      )
+      .run('host_name', clean);
+    this.db
+      .prepare('UPDATE devices SET name = ? WHERE is_host = 1')
+      .run(clean);
+    this._invalidateSettingsCache();
+    return this.getSettings();
+  }
+
+  setAuthMode(authMode) {
+    if (authMode !== 'trusted' && authMode !== 'open') {
+      return this.getSettings();
+    }
+    this.db
+      .prepare(
+        'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+      )
+      .run('auth_mode', authMode);
+    this._invalidateSettingsCache();
+    return this.getSettings();
+  }
+
+  rotatePairCode() {
+    this.db
+      .prepare(
+        'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+      )
+      .run('pair_code', generatePairCode());
+    this._invalidateSettingsCache();
+    return this.getSettings();
+  }
+
+  updateSettings({ hostName, authMode, regeneratePairCode } = {}) {
     if (hostName !== undefined && String(hostName).trim()) {
-      const clean = String(hostName).trim().slice(0, 40);
-      upsert.run('host_name', clean);
-      this.db
-        .prepare('UPDATE devices SET name = ? WHERE is_host = 1')
-        .run(clean);
+      this.setHostName(hostName);
     }
     if (authMode === 'trusted' || authMode === 'open') {
-      upsert.run('auth_mode', authMode);
+      this.setAuthMode(authMode);
     }
     if (regeneratePairCode) {
-      upsert.run('pair_code', generatePairCode());
+      this.rotatePairCode();
     }
     return this.getSettings();
   }
@@ -258,35 +394,99 @@ class LanDropDB {
 
   // ---------- Conversations ----------
   listConversations() {
-    const convs = this.db
+    const rows = this.db
       .prepare(
-        `SELECT c.*,
-          cat.name as category_name,
-          cat.color as category_color,
-          (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) as message_count,
-          (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id AND m.type != 'text') as file_count
+        `WITH msg_stats AS (
+           SELECT
+             conversation_id,
+             COUNT(*) AS message_count,
+             SUM(CASE WHEN type != 'text' THEN 1 ELSE 0 END) AS file_count
+           FROM messages
+           GROUP BY conversation_id
+         ),
+         ranked_msgs AS (
+           SELECT
+             conversation_id,
+             id,
+             type,
+             content,
+             file_name,
+             sender_name,
+             created_at,
+             ROW_NUMBER() OVER (
+               PARTITION BY conversation_id
+               ORDER BY created_at DESC, id DESC
+             ) AS rn
+           FROM messages
+         )
+         SELECT
+           c.*,
+           cat.name AS category_name,
+           cat.color AS category_color,
+           COALESCE(s.message_count, 0) AS message_count,
+           COALESCE(s.file_count, 0) AS file_count,
+           lm.id AS lm_id,
+           lm.type AS lm_type,
+           lm.content AS lm_content,
+           lm.file_name AS lm_file_name,
+           lm.sender_name AS lm_sender_name,
+           lm.created_at AS lm_created_at
          FROM conversations c
          LEFT JOIN categories cat ON c.category_id = cat.id
+         LEFT JOIN msg_stats s ON s.conversation_id = c.id
+         LEFT JOIN ranked_msgs lm ON lm.conversation_id = c.id AND lm.rn = 1
          ORDER BY c.pinned DESC, c.last_message_at DESC, c.created_at DESC`
       )
       .all();
 
-    const lastMsgStmt = this.db.prepare(
-      `SELECT id, type, content, file_name, sender_name, created_at
-       FROM messages
-       WHERE conversation_id = ?
-       ORDER BY created_at DESC
-       LIMIT 1`
-    );
+    return rows.map((row) => {
+      const {
+        lm_id,
+        lm_type,
+        lm_content,
+        lm_file_name,
+        lm_sender_name,
+        lm_created_at,
+        ...conv
+      } = row;
 
-    return convs.map((c) => {
-      const lastMessage = lastMsgStmt.get(c.id) || null;
+      const lastMessage = lm_id
+        ? {
+            id: lm_id,
+            type: lm_type,
+            content: lm_content,
+            file_name: lm_file_name,
+            sender_name: lm_sender_name,
+            created_at: lm_created_at,
+          }
+        : null;
+
       return {
-        ...c,
-        pinned: Boolean(c.pinned),
+        ...conv,
+        pinned: Boolean(conv.pinned),
         last_message: lastMessage,
       };
     });
+  }
+
+  getAggregateStats() {
+    const row = this.db
+      .prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM conversations) AS conversation_count,
+           COUNT(*) AS message_count,
+           COALESCE(SUM(CASE WHEN type != 'text' THEN 1 ELSE 0 END), 0) AS file_count,
+           COALESCE(SUM(CASE WHEN type != 'text' THEN file_size ELSE 0 END), 0) AS total_bytes
+         FROM messages`
+      )
+      .get();
+
+    return {
+      conversationCount: row.conversation_count || 0,
+      messageCount: row.message_count || 0,
+      fileCount: row.file_count || 0,
+      totalBytes: row.total_bytes || 0,
+    };
   }
 
   getConversation(id) {
@@ -303,6 +503,7 @@ class LanDropDB {
   }
 
   createConversation({ name, icon = '💬', categoryId = null, description = '', pinned = false }) {
+    const validCatId = this._assertCategoryExists(categoryId);
     const id = `conv-${uuidv4().slice(0, 8)}`;
     const now = Date.now();
     this.db
@@ -314,14 +515,14 @@ class LanDropDB {
         id,
         String(name).trim().slice(0, 40),
         icon || '💬',
-        categoryId || null,
+        validCatId,
         pinned ? 1 : 0,
         String(description || '').slice(0, 120),
         now,
         now
       );
     // 提前创建该对话的本地文件存储目录
-    fs.mkdirSync(this.getConversationFilesDir(id), { recursive: true });
+    this.getConversationFilesDir(id, { create: true });
     return this.getConversation(id);
   }
 
@@ -335,7 +536,9 @@ class LanDropDB {
       name !== undefined ? String(name).trim().slice(0, 40) : existing.name;
     const nextIcon = icon !== undefined ? icon : existing.icon;
     const nextCat =
-      categoryId !== undefined ? categoryId || null : existing.category_id;
+      categoryId !== undefined
+        ? this._assertCategoryExists(categoryId)
+        : existing.category_id;
     const nextPinned =
       pinned !== undefined ? (pinned ? 1 : 0) : existing.pinned;
     const nextDesc =
@@ -355,32 +558,86 @@ class LanDropDB {
   }
 
   deleteConversation(id) {
-    const filesDir = this.getConversationFilesDir(id);
+    const existing = this.db
+      .prepare('SELECT id FROM conversations WHERE id = ?')
+      .get(id);
+    if (!existing) return false;
+
+    const refs = this.db
+      .prepare(
+        `SELECT DISTINCT file_path, thumb_path
+         FROM messages
+         WHERE conversation_id = ?
+           AND (file_path IS NOT NULL OR thumb_path IS NOT NULL)`
+      )
+      .all(id);
+
+    const filesDir = this.getConversationFilesDir(id, { create: false });
     const res = this.db
       .prepare('DELETE FROM conversations WHERE id = ?')
       .run(id);
-    if (res.changes > 0 && fs.existsSync(filesDir)) {
-      fs.rmSync(filesDir, { recursive: true, force: true });
+    if (res.changes === 0) return false;
+
+    const filePaths = new Set();
+    const thumbPaths = new Set();
+    for (const r of refs) {
+      if (r.file_path) filePaths.add(r.file_path);
+      if (r.thumb_path) thumbPaths.add(r.thumb_path);
     }
-    return res.changes > 0;
+
+    const fileRefStmt = this.db.prepare(
+      'SELECT COUNT(*) as c FROM messages WHERE file_path = ?'
+    );
+    const thumbRefStmt = this.db.prepare(
+      'SELECT COUNT(*) as c FROM messages WHERE thumb_path = ?'
+    );
+
+    for (const fp of filePaths) {
+      if (fileRefStmt.get(fp).c === 0) {
+        this._safeUnlink(fp, this.filesDir);
+      }
+    }
+    for (const tp of thumbPaths) {
+      if (thumbRefStmt.get(tp).c === 0) {
+        this._safeUnlink(tp, this.thumbsDir);
+      }
+    }
+
+    // 仅当目录已空时移除（避免误删被其他对话转发引用的原文件）
+    this._removeDirIfEmpty(filesDir);
+    return true;
   }
 
-  getConversationFilesDir(conversationId) {
+  getConversationFilesDir(conversationId, { create = true } = {}) {
     const safeId = String(conversationId).replace(/[^a-zA-Z0-9_-]/g, '');
     const dir = path.join(this.filesDir, safeId);
-    fs.mkdirSync(dir, { recursive: true });
+    if (create) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
     return dir;
   }
 
   // ---------- Messages ----------
-  listMessages(conversationId, { limit = 200, before = null, type = null, q = null } = {}) {
+  listMessages(
+    conversationId,
+    { limit = 60, before = null, beforeId = null, type = null, q = null } = {}
+  ) {
     let sql = 'SELECT * FROM messages WHERE conversation_id = ?';
     const params = [conversationId];
 
-    if (before) {
-      sql += ' AND created_at < ?';
-      params.push(Number(before));
+    if (before !== null && before !== undefined && before !== '') {
+      const beforeTs = Number(before);
+      if (Number.isFinite(beforeTs)) {
+        if (beforeId) {
+          sql += ' AND (created_at < ? OR (created_at = ? AND id < ?))';
+          params.push(beforeTs, beforeTs, String(beforeId));
+        } else {
+          sql += ' AND created_at < ?';
+          params.push(beforeTs);
+        }
+      }
     }
+
     if (type && type !== 'all') {
       if (type === 'media') {
         sql += " AND type IN ('image', 'video')";
@@ -388,20 +645,27 @@ class LanDropDB {
         sql += " AND type IN ('file', 'audio', 'video', 'image')";
       } else {
         sql += ' AND type = ?';
-        params.push(type);
+        params.push(String(type));
       }
     }
+
     if (q && String(q).trim()) {
       const like = `%${String(q).trim()}%`;
       sql += ' AND (content LIKE ? OR file_name LIKE ?)';
       params.push(like, like);
     }
 
-    sql += ' ORDER BY created_at DESC LIMIT ?';
-    params.push(Math.min(Number(limit) || 200, 500));
+    const safeLimit = Math.max(1, Math.min(Number(limit) || 60, 500));
+    sql += ' ORDER BY created_at DESC, id DESC LIMIT ?';
+    params.push(safeLimit + 1);
 
     const rows = this.db.prepare(sql).all(...params);
-    return rows.reverse();
+    const hasMore = rows.length > safeLimit;
+    const pageRows = hasMore ? rows.slice(0, safeLimit) : rows;
+    return {
+      messages: pageRows.reverse(),
+      hasMore,
+    };
   }
 
   searchMessages(query, limit = 50) {
@@ -426,6 +690,10 @@ class LanDropDB {
     filePath = null,
     fileSize = 0,
     mimeType = null,
+    thumbPath = null,
+    mediaWidth = 0,
+    mediaHeight = 0,
+    mediaDuration = 0,
     senderDeviceId = null,
     senderName = '本机电脑',
     senderType = 'desktop',
@@ -436,8 +704,9 @@ class LanDropDB {
       .prepare(
         `INSERT INTO messages (
           id, conversation_id, type, content, file_name, file_path, file_size, mime_type,
+          thumb_path, media_width, media_height, media_duration,
           sender_device_id, sender_name, sender_type, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -448,6 +717,10 @@ class LanDropDB {
         filePath,
         fileSize || 0,
         mimeType,
+        thumbPath || null,
+        Number(mediaWidth) || 0,
+        Number(mediaHeight) || 0,
+        Number(mediaDuration) || 0,
         senderDeviceId,
         senderName,
         senderType,
@@ -461,6 +734,103 @@ class LanDropDB {
     return this.db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
   }
 
+  createMessagesBatch(items) {
+    if (!Array.isArray(items) || items.length === 0) return [];
+
+    const insertStmt = this.db.prepare(
+      `INSERT INTO messages (
+        id, conversation_id, type, content, file_name, file_path, file_size, mime_type,
+        thumb_path, media_width, media_height, media_duration,
+        sender_device_id, sender_name, sender_type, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const updateConvStmt = this.db.prepare(
+      'UPDATE conversations SET last_message_at = ? WHERE id = ?'
+    );
+    const selectMsgStmt = this.db.prepare('SELECT * FROM messages WHERE id = ?');
+
+    const baseNow = Date.now();
+    const insertedIds = [];
+    const convMaxTime = new Map();
+
+    this.db.exec('BEGIN');
+    try {
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        const id = uuidv4();
+        const createdAt = baseNow + i;
+        insertStmt.run(
+          id,
+          item.conversationId,
+          item.type,
+          item.content || '',
+          item.fileName || null,
+          item.filePath || null,
+          item.fileSize || 0,
+          item.mimeType || null,
+          item.thumbPath || null,
+          Number(item.mediaWidth) || 0,
+          Number(item.mediaHeight) || 0,
+          Number(item.mediaDuration) || 0,
+          item.senderDeviceId || null,
+          item.senderName || '本机电脑',
+          item.senderType || 'desktop',
+          createdAt
+        );
+        insertedIds.push(id);
+        const prevMax = convMaxTime.get(item.conversationId) || 0;
+        if (createdAt > prevMax) {
+          convMaxTime.set(item.conversationId, createdAt);
+        }
+      }
+
+      for (const [convId, ts] of convMaxTime.entries()) {
+        updateConvStmt.run(ts, convId);
+      }
+
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch (_) {}
+      throw err;
+    }
+
+    return insertedIds.map((id) => selectMsgStmt.get(id));
+  }
+
+  updateMessageMediaMeta(id, { thumbPath, mediaWidth, mediaHeight, mediaDuration } = {}) {
+    const existing = this.getMessage(id);
+    if (!existing) return null;
+
+    const sets = [];
+    const params = [];
+    if (thumbPath !== undefined) {
+      sets.push('thumb_path = ?');
+      params.push(thumbPath);
+    }
+    if (mediaWidth !== undefined) {
+      sets.push('media_width = ?');
+      params.push(Number(mediaWidth) || 0);
+    }
+    if (mediaHeight !== undefined) {
+      sets.push('media_height = ?');
+      params.push(Number(mediaHeight) || 0);
+    }
+    if (mediaDuration !== undefined) {
+      sets.push('media_duration = ?');
+      params.push(Number(mediaDuration) || 0);
+    }
+
+    if (sets.length === 0) return existing;
+
+    params.push(id);
+    this.db
+      .prepare(`UPDATE messages SET ${sets.join(', ')} WHERE id = ?`)
+      .run(...params);
+    return this.getMessage(id);
+  }
+
   getMessage(id) {
     return this.db.prepare('SELECT * FROM messages WHERE id = ?').get(id);
   }
@@ -469,36 +839,64 @@ class LanDropDB {
     const msg = this.getMessage(id);
     if (!msg) return null;
     this.db.prepare('DELETE FROM messages WHERE id = ?').run(id);
+
     if (msg.file_path) {
-      const fullPath = path.join(this.filesDir, msg.file_path);
-      // 仅当没有其他转发消息引用该文件时删除物理文件
       const refCount = this.db
         .prepare('SELECT COUNT(*) as c FROM messages WHERE file_path = ?')
         .get(msg.file_path).c;
-      if (refCount === 0 && fs.existsSync(fullPath)) {
-        fs.unlinkSync(fullPath);
+      if (refCount === 0) {
+        this._safeUnlink(msg.file_path, this.filesDir);
       }
     }
+
+    if (msg.thumb_path) {
+      const thumbRefCount = this.db
+        .prepare('SELECT COUNT(*) as c FROM messages WHERE thumb_path = ?')
+        .get(msg.thumb_path).c;
+      if (thumbRefCount === 0) {
+        this._safeUnlink(msg.thumb_path, this.thumbsDir);
+      }
+    }
+
     return msg;
   }
 
   clearConversationMessages(conversationId) {
-    const msgs = this.db
-      .prepare('SELECT file_path FROM messages WHERE conversation_id = ? AND file_path IS NOT NULL')
+    const refs = this.db
+      .prepare(
+        `SELECT DISTINCT file_path, thumb_path
+         FROM messages
+         WHERE conversation_id = ?
+           AND (file_path IS NOT NULL OR thumb_path IS NOT NULL)`
+      )
       .all(conversationId);
+
     this.db
       .prepare('DELETE FROM messages WHERE conversation_id = ?')
       .run(conversationId);
 
-    for (const m of msgs) {
-      const refCount = this.db
-        .prepare('SELECT COUNT(*) as c FROM messages WHERE file_path = ?')
-        .get(m.file_path).c;
-      if (refCount === 0) {
-        const fullPath = path.join(this.filesDir, m.file_path);
-        if (fs.existsSync(fullPath)) {
-          fs.unlinkSync(fullPath);
-        }
+    const filePaths = new Set();
+    const thumbPaths = new Set();
+    for (const r of refs) {
+      if (r.file_path) filePaths.add(r.file_path);
+      if (r.thumb_path) thumbPaths.add(r.thumb_path);
+    }
+
+    const fileRefStmt = this.db.prepare(
+      'SELECT COUNT(*) as c FROM messages WHERE file_path = ?'
+    );
+    const thumbRefStmt = this.db.prepare(
+      'SELECT COUNT(*) as c FROM messages WHERE thumb_path = ?'
+    );
+
+    for (const fp of filePaths) {
+      if (fileRefStmt.get(fp).c === 0) {
+        this._safeUnlink(fp, this.filesDir);
+      }
+    }
+    for (const tp of thumbPaths) {
+      if (thumbRefStmt.get(tp).c === 0) {
+        this._safeUnlink(tp, this.thumbsDir);
       }
     }
     return true;
@@ -582,6 +980,7 @@ class LanDropDB {
           "INSERT INTO settings (key, value) VALUES ('host_name', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
         )
         .run(clean);
+      this._invalidateSettingsCache();
     }
     return this.getDeviceById(id);
   }
@@ -598,4 +997,4 @@ class LanDropDB {
   }
 }
 
-module.exports = { LanDropDB };
+module.exports = { LanDropDB, generatePairCode };

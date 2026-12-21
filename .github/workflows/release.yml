@@ -84,6 +84,16 @@ jobs:
           distribution: temurin
           java-version: 21
 
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('web/android/**/*.gradle*', 'web/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
       - name: Install web & Capacitor dependencies
         run: npm --prefix web ci --no-audit --no-fund
 
@@ -93,11 +103,11 @@ jobs:
           npm run build
           npx cap sync android
 
-      - name: Build Android APK
+      - name: Test & Build Android APK
         working-directory: web/android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug
+          ./gradlew :app:testDebugUnitTest assembleDebug
           mkdir -p ../../release
           cp app/build/outputs/apk/debug/app-debug.apk ../../release/LanDrop-Console-Android.apk
 
