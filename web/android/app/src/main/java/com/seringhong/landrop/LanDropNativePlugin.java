@@ -24,10 +24,12 @@ import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.view.Window;
+import android.view.WindowManager;
 import android.webkit.MimeTypeMap;
 import androidx.activity.result.ActivityResult;
 import androidx.annotation.NonNull;
@@ -48,6 +50,7 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -61,6 +64,7 @@ import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.InterfaceAddress;
+import java.net.MalformedURLException;
 import java.net.NetworkInterface;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
@@ -111,6 +115,7 @@ public class LanDropNativePlugin extends Plugin {
     private static final int DEFAULT_DISCOVERY_TIMEOUT_MS = 1200;
 
     private static final int DOWNLOAD_BUFFER_SIZE = 65536;
+    private static final int MAX_DOWNLOAD_RETRIES = 5;
     private static final long PROGRESS_EMIT_INTERVAL_MS = 120L;
     private static final long SPEED_WINDOW_MS = 400L;
     private static final long NETWORK_DEBOUNCE_MS = 400L;
@@ -139,6 +144,12 @@ public class LanDropNativePlugin extends Plugin {
     private final ConcurrentHashMap<String, DownloadTask> activeDownloads = new ConcurrentHashMap<>();
     private final Object destinationCreateLock = new Object();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    private final Object transferLock = new Object();
+    private int activeTransferCount = 0;
+    private boolean uploadActive = false;
+    private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
 
     private ConnectivityManager.NetworkCallback networkCallback;
     private final Runnable networkEmitRunnable = () -> {
@@ -226,6 +237,7 @@ public class LanDropNativePlugin extends Plugin {
 
         downloadExecutor.shutdownNow();
         discoveryExecutor.shutdownNow();
+        releaseLocksQuietly();
 
         LanDropNativePlugin current = activeInstance.get();
         if (current == this) {
@@ -532,6 +544,7 @@ public class LanDropNativePlugin extends Plugin {
 
         final DownloadTask task = new DownloadTask();
         activeDownloads.put(downloadId, task);
+        acquireTransferLocks();
 
         try {
             downloadExecutor.execute(() -> {
@@ -551,37 +564,9 @@ public class LanDropNativePlugin extends Plugin {
                     return;
                 }
 
-                URL targetUrl = new URL(url.trim());
-                conn = (HttpURLConnection) targetUrl.openConnection();
-                task.conn = conn;
-                conn.setRequestMethod("GET");
-                conn.setConnectTimeout(10000);
-                conn.setReadTimeout(30000);
-                conn.setInstanceFollowRedirects(true);
-                if (token != null && !token.trim().isEmpty()) {
-                    conn.setRequestProperty("X-Device-Token", token.trim());
-                }
-
-                int responseCode = conn.getResponseCode();
-                if (responseCode != HttpURLConnection.HTTP_OK && responseCode != HttpURLConnection.HTTP_PARTIAL) {
-                    throw new IOException("服务器返回 HTTP " + responseCode);
-                }
-
-                long totalBytes = resolveContentLength(conn, expectedSize);
-                String realMime = resolveMimeType(rawMimeType, safeFileName, conn.getContentType());
-
-                dest = prepareDownloadDestination(
-                    getContext(),
-                    safeFileName,
-                    realMime,
-                    conversationName,
-                    saveToGalleryArg
-                );
-                finalFileName = dest.fileName;
-                displayPath = dest.displayPath;
-
-                input = conn.getInputStream();
-                OutputStream output = dest.outputStream;
+                long totalBytes = expectedSize;
+                String realMime = null;
+                OutputStream output = null;
 
                 byte[] buffer = new byte[DOWNLOAD_BUFFER_SIZE];
                 long totalRead = 0L;
@@ -590,55 +575,132 @@ public class LanDropNativePlugin extends Plugin {
                 long windowStartBytes = 0L;
                 long lastEmitTime = 0L;
                 long currentSpeed = 0L;
+                int failedAttempts = 0;
 
-                emitDownloadState(
-                    downloadId,
-                    0L,
-                    totalBytes,
-                    0,
-                    0L,
-                    "downloading",
-                    finalFileName,
-                    displayPath,
-                    null,
-                    null
-                );
+                // Wi-Fi hiccups are routine on phones: reconnect and resume from the last written byte.
+                while (!task.cancelled.get()) {
+                    long bytesAtAttemptStart = totalRead;
+                    try {
+                        conn = (HttpURLConnection) new URL(url.trim()).openConnection();
+                        task.conn = conn;
+                        conn.setRequestMethod("GET");
+                        conn.setConnectTimeout(10000);
+                        conn.setReadTimeout(30000);
+                        conn.setInstanceFollowRedirects(true);
+                        // Transparent gzip would make byte offsets meaningless for resuming
+                        conn.setRequestProperty("Accept-Encoding", "identity");
+                        if (token != null && !token.trim().isEmpty()) {
+                            conn.setRequestProperty("X-Device-Token", token.trim());
+                        }
+                        if (totalRead > 0L) {
+                            conn.setRequestProperty("Range", "bytes=" + totalRead + "-");
+                        }
 
-                int bytesRead;
-                while ((bytesRead = input.read(buffer)) != -1) {
-                    if (task.cancelled.get()) {
+                        int responseCode = conn.getResponseCode();
+                        if (responseCode != HttpURLConnection.HTTP_OK && responseCode != HttpURLConnection.HTTP_PARTIAL) {
+                            throw new HttpStatusException(responseCode);
+                        }
+
+                        if (dest == null) {
+                            totalBytes = resolveContentLength(conn, expectedSize);
+                            realMime = resolveMimeType(rawMimeType, safeFileName, conn.getContentType());
+                            try {
+                                dest = prepareDownloadDestination(
+                                    getContext(),
+                                    safeFileName,
+                                    realMime,
+                                    conversationName,
+                                    saveToGalleryArg
+                                );
+                            } catch (IOException e) {
+                                throw new LocalStorageException(e);
+                            }
+                            output = dest.outputStream;
+                            finalFileName = dest.fileName;
+                            displayPath = dest.displayPath;
+                            emitDownloadState(
+                                downloadId,
+                                0L,
+                                totalBytes,
+                                0,
+                                0L,
+                                "downloading",
+                                finalFileName,
+                                displayPath,
+                                null,
+                                null
+                            );
+                        }
+
+                        input = conn.getInputStream();
+                        // Server ignored the Range header and restarted from byte 0: discard what we already have
+                        long bytesToSkip = responseCode == HttpURLConnection.HTTP_PARTIAL ? 0L : totalRead;
+
+                        int bytesRead;
+                        while ((bytesRead = input.read(buffer)) != -1) {
+                            if (task.cancelled.get()) {
+                                break;
+                            }
+                            int offset = (int) Math.min(bytesToSkip, bytesRead);
+                            bytesToSkip -= offset;
+                            int length = bytesRead - offset;
+                            if (length <= 0) {
+                                continue;
+                            }
+                            try {
+                                output.write(buffer, offset, length);
+                            } catch (IOException e) {
+                                throw new LocalStorageException(e);
+                            }
+                            totalRead += length;
+
+                            long now = System.currentTimeMillis();
+                            long windowElapsed = now - windowStartTime;
+                            if (windowElapsed >= SPEED_WINDOW_MS) {
+                                currentSpeed = (long) (((totalRead - windowStartBytes) * 1000.0) / windowElapsed);
+                                windowStartTime = now;
+                                windowStartBytes = totalRead;
+                            } else if (currentSpeed == 0L && now > startTime) {
+                                currentSpeed = (long) ((totalRead * 1000.0) / (now - startTime));
+                            }
+
+                            if (now - lastEmitTime >= PROGRESS_EMIT_INTERVAL_MS) {
+                                int percent = totalBytes > 0L
+                                    ? (int) Math.min(99L, (totalRead * 100L) / totalBytes)
+                                    : 0;
+                                emitDownloadState(
+                                    downloadId,
+                                    totalRead,
+                                    totalBytes,
+                                    percent,
+                                    currentSpeed,
+                                    "downloading",
+                                    finalFileName,
+                                    displayPath,
+                                    null,
+                                    null
+                                );
+                                lastEmitTime = now;
+                            }
+                        }
+
+                        if (!task.cancelled.get() && totalBytes > 0L && totalRead < totalBytes) {
+                            throw new EOFException("connection closed early");
+                        }
                         break;
-                    }
-                    output.write(buffer, 0, bytesRead);
-                    totalRead += bytesRead;
-
-                    long now = System.currentTimeMillis();
-                    long windowElapsed = now - windowStartTime;
-                    if (windowElapsed >= SPEED_WINDOW_MS) {
-                        currentSpeed = (long) (((totalRead - windowStartBytes) * 1000.0) / windowElapsed);
-                        windowStartTime = now;
-                        windowStartBytes = totalRead;
-                    } else if (currentSpeed == 0L && now > startTime) {
-                        currentSpeed = (long) ((totalRead * 1000.0) / (now - startTime));
-                    }
-
-                    if (now - lastEmitTime >= PROGRESS_EMIT_INTERVAL_MS) {
-                        int percent = totalBytes > 0L
-                            ? (int) Math.min(99L, (totalRead * 100L) / totalBytes)
-                            : 0;
-                        emitDownloadState(
-                            downloadId,
-                            totalRead,
-                            totalBytes,
-                            percent,
-                            currentSpeed,
-                            "downloading",
-                            finalFileName,
-                            displayPath,
-                            null,
-                            null
-                        );
-                        lastEmitTime = now;
+                    } catch (IOException e) {
+                        if (task.cancelled.get()) {
+                            break;
+                        }
+                        // Any progress means the link recovered in between, so start counting afresh
+                        failedAttempts = totalRead > bytesAtAttemptStart ? 1 : failedAttempts + 1;
+                        if (!isRetryableDownloadError(e) || failedAttempts > MAX_DOWNLOAD_RETRIES) {
+                            throw e;
+                        }
+                        closeQuietly(input);
+                        input = null;
+                        conn.disconnect();
+                        waitBeforeRetry(task, LanDropNativeUtils.retryDelayMs(failedAttempts));
                     }
                 }
 
@@ -661,8 +723,12 @@ public class LanDropNativePlugin extends Plugin {
                     return;
                 }
 
-                output.flush();
-                output.close();
+                try {
+                    output.flush();
+                    output.close();
+                } catch (IOException e) {
+                    throw new LocalStorageException(e);
+                }
 
                 String resolvedFinalName = finalizeDestination(getContext(), dest, realMime);
                 if (resolvedFinalName != null && !resolvedFinalName.isEmpty()) {
@@ -717,9 +783,7 @@ public class LanDropNativePlugin extends Plugin {
                     );
                     resolveDownloadCancelled(call, downloadId, finalFileName, displayPath, 0L, expectedSize);
                 } else {
-                    String errMsg = e.getMessage() != null && !e.getMessage().isEmpty()
-                        ? e.getMessage()
-                        : "下载失败";
+                    String errMsg = describeDownloadError(e);
                     emitDownloadState(
                         downloadId,
                         0L,
@@ -742,12 +806,143 @@ public class LanDropNativePlugin extends Plugin {
                     } catch (Exception ignored) {}
                 }
                 activeDownloads.remove(downloadId, task);
+                releaseTransferLocks();
             }
         });
         } catch (RejectedExecutionException e) {
             activeDownloads.remove(downloadId, task);
+            releaseTransferLocks();
             call.reject("下载服务已停止", "UNAVAILABLE", e);
         }
+    }
+
+    /** Server answered with an HTTP error; only 5xx/408/429 are worth retrying. */
+    private static final class HttpStatusException extends IOException {
+        final int statusCode;
+
+        HttpStatusException(int statusCode) {
+            super("服务器返回 HTTP " + statusCode);
+            this.statusCode = statusCode;
+        }
+    }
+
+    /** Failure on the phone side (storage full, directory revoked): reconnecting cannot help. */
+    private static final class LocalStorageException extends IOException {
+        LocalStorageException(IOException cause) {
+            super(cause.getMessage(), cause);
+        }
+    }
+
+    private static boolean isRetryableDownloadError(IOException e) {
+        if (e instanceof LocalStorageException || e instanceof MalformedURLException) {
+            return false;
+        }
+        if (e instanceof HttpStatusException) {
+            return LanDropNativeUtils.isRetryableHttpStatus(((HttpStatusException) e).statusCode);
+        }
+        return true;
+    }
+
+    private static String describeDownloadError(Exception e) {
+        if (e instanceof HttpStatusException) {
+            int code = ((HttpStatusException) e).statusCode;
+            if (code == 401) return "设备未配对或已失效，请重新配对";
+            if (code == 404) return "电脑上的原文件已不存在";
+            return e.getMessage();
+        }
+        if (e instanceof LocalStorageException) {
+            return "无法写入手机存储，请检查剩余空间和保存目录：" + e.getMessage();
+        }
+        if (e instanceof IOException) {
+            return "多次重连后仍连不上电脑，请确认手机和电脑在同一 Wi-Fi";
+        }
+        return e.getMessage() != null && !e.getMessage().isEmpty() ? e.getMessage() : "下载失败";
+    }
+
+    /** Sleeps in short slices so that cancelling takes effect immediately. */
+    private static void waitBeforeRetry(DownloadTask task, long delayMs) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + delayMs;
+        while (!task.cancelled.get() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(100L);
+        }
+    }
+
+    // ---------- Keep CPU / Wi-Fi awake while transferring ----------
+
+    @SuppressWarnings("deprecation")
+    private void acquireTransferLocks() {
+        synchronized (transferLock) {
+            activeTransferCount++;
+            try {
+                if (wakeLock == null) {
+                    PowerManager pm = (PowerManager) getContext().getSystemService(Context.POWER_SERVICE);
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LanDrop:transfer");
+                    wakeLock.setReferenceCounted(false);
+                }
+                // Timeout is a safety net so a bug can never drain the battery forever
+                wakeLock.acquire(60L * 60L * 1000L);
+                if (wifiLock == null) {
+                    WifiManager wm = (WifiManager) getContext().getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                    wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "LanDrop:transfer");
+                    wifiLock.setReferenceCounted(false);
+                }
+                if (!wifiLock.isHeld()) {
+                    wifiLock.acquire();
+                }
+            } catch (Exception e) {
+                Logger.warn(getLogTag(), "Failed to acquire transfer locks: " + e.getMessage());
+            }
+        }
+    }
+
+    private void releaseTransferLocks() {
+        synchronized (transferLock) {
+            activeTransferCount = Math.max(0, activeTransferCount - 1);
+            if (activeTransferCount == 0) {
+                releaseLocksQuietly();
+            }
+        }
+    }
+
+    private void releaseLocksQuietly() {
+        synchronized (transferLock) {
+            try {
+                if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+            } catch (Exception ignored) {}
+            try {
+                if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+            } catch (Exception ignored) {}
+        }
+    }
+
+    /**
+     * Uploads run inside the WebView, which the system freezes once the screen turns off,
+     * so the screen is kept on for their duration.
+     */
+    @PluginMethod
+    public void setTransferActive(PluginCall call) {
+        final boolean active = Boolean.TRUE.equals(call.getBoolean("active", false));
+        synchronized (transferLock) {
+            if (active != uploadActive) {
+                uploadActive = active;
+                if (active) {
+                    acquireTransferLocks();
+                } else {
+                    releaseTransferLocks();
+                }
+            }
+        }
+        final Activity activity = getActivity();
+        if (activity != null) {
+            activity.runOnUiThread(() -> {
+                if (active) {
+                    activity.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                } else {
+                    activity.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                }
+            });
+        }
+        call.resolve();
     }
 
     @PluginMethod

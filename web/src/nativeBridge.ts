@@ -68,6 +68,7 @@ export interface LanDropNativePlugin {
     navigationBarColor?: string;
   }): Promise<void>;
   moveToBackground(): Promise<void>;
+  setTransferActive(options: { active: boolean }): Promise<void>;
   addListener(
     eventName: 'downloadProgress',
     listenerFunc: (event: NativeDownloadProgressEvent) => void
@@ -341,6 +342,16 @@ export async function syncSystemBars(
       statusBarColor,
       navigationBarColor,
     });
+  } catch {
+    // Ignore when native method unavailable
+  }
+}
+
+/** 上传期间保持屏幕与 Wi-Fi 唤醒：上传由 WebView 执行，熄屏后系统会冻结它 */
+export async function setTransferActive(active: boolean): Promise<void> {
+  if (!isNativeAndroid()) return;
+  try {
+    await LanDropNative.setTransferActive({ active });
   } catch {
     // Ignore when native method unavailable
   }
