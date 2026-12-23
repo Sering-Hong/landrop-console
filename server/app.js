@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
+const { pipeline } = require('stream');
 const express = require('express');
 const cors = require('cors');
 const multer = require('multer');
@@ -263,7 +264,9 @@ function createLanDropServer({
   const server = http.createServer(app);
   // 禁止大文件上传/下载在 5 分钟默认超时处被强行切断
   server.requestTimeout = 0;
-  server.headersTimeout = 60000;
+  // 默认 5 秒就回收空闲连接，手机恰好复用该连接发请求时会被重置，表现为偶发“网络异常”
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 70000;
 
   const wss = new WebSocketServer({ server, path: '/ws' });
 
@@ -888,39 +891,97 @@ function createLanDropServer({
     res.status(201).json({ message: msg });
   });
 
+  const isThumbField = (name) => name === 'thumbs' || name === 'thumb';
+
+  function resolveUploadTarget(req, file) {
+    const uniquePrefix = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    if (isThumbField(file.fieldname)) {
+      fs.mkdirSync(db.thumbsDir, { recursive: true });
+      const ext = String(file.mimetype || '').toLowerCase() === 'image/webp' ? '.webp' : '.jpg';
+      return { dir: db.thumbsDir, name: `thumb-${uniquePrefix}${ext}` };
+    }
+    const safeBase = decodeFilename(file.originalname)
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+      .slice(0, 120);
+    return { dir: db.getConversationFilesDir(req.params.id), name: `${uniquePrefix}-${safeBase}` };
+  }
+
+  // 自行落盘而不用 multer.diskStorage：后者在客户端断线时不会关闭写入流，半截文件会一直留在磁盘上
+  const uploadStorage = {
+    _handleFile(req, file, cb) {
+      let target;
+      try {
+        target = resolveUploadTarget(req, file);
+      } catch (err) {
+        cb(err);
+        return;
+      }
+      const fullPath = path.join(target.dir, target.name);
+      const out = fs.createWriteStream(fullPath);
+      req._uploadStreams.add(out);
+      pipeline(file.stream, out, (err) => {
+        req._uploadStreams.delete(out);
+        if (err) {
+          safeUnlinkAbs(fullPath);
+          cb(err);
+          return;
+        }
+        req._uploadPaths.push(fullPath);
+        cb(null, {
+          destination: target.dir,
+          filename: target.name,
+          path: fullPath,
+          size: out.bytesWritten,
+        });
+      });
+    },
+    _removeFile(_req, file, cb) {
+      safeUnlinkAbs(file.path);
+      cb(null);
+    },
+  };
+
   const upload = multer({
-    storage: multer.diskStorage({
-      destination: (req, file, cb) => {
-        if (file.fieldname === 'thumbs') {
-          fs.mkdirSync(db.thumbsDir, { recursive: true });
-          cb(null, db.thumbsDir);
-          return;
-        }
-        const dir = db.getConversationFilesDir(req.params.id);
-        cb(null, dir);
-      },
-      filename: (_req, file, cb) => {
-        const uniquePrefix = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-        if (file.fieldname === 'thumbs') {
-          const mime = String(file.mimetype || '').toLowerCase();
-          const ext = mime === 'image/webp' ? '.webp' : '.jpg';
-          cb(null, `thumb-${uniquePrefix}${ext}`);
-          return;
-        }
-        const original = decodeFilename(file.originalname);
-        const safeBase = original.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 120);
-        cb(null, `${uniquePrefix}-${safeBase}`);
-      },
-    }),
+    storage: uploadStorage,
     limits: {
       files: 100,
       fileSize: 4 * 1024 * 1024 * 1024,
     },
   });
 
+  // 上传去重：客户端超时重发时带同一个 clientId，若上次其实已收下（只是响应丢了）就直接返回原消息
+  const recentUploads = new Map(); // `${conversationId}:${clientId}` -> { ids, at }
+  const UPLOAD_DEDUP_TTL = 30 * 60 * 1000;
+
+  function uploadDedupKey(req) {
+    const clientId = String(req.query.clientId || '').trim();
+    return /^[A-Za-z0-9_-]{8,64}$/.test(clientId) ? `${req.params.id}:${clientId}` : '';
+  }
+
+  function lookupUpload(key) {
+    const hit = key ? recentUploads.get(key) : null;
+    if (!hit) return null;
+    const messages = hit.ids.map((id) => db.getMessage(id)).filter(Boolean);
+    // 消息已被用户删除则视为没传过，允许重新发送
+    if (Date.now() - hit.at > UPLOAD_DEDUP_TTL || messages.length !== hit.ids.length) {
+      recentUploads.delete(key);
+      return null;
+    }
+    return messages;
+  }
+
+  function rememberUpload(key, messages) {
+    if (!key) return;
+    recentUploads.set(key, { ids: messages.map((m) => m.id), at: Date.now() });
+    if (recentUploads.size > 1000) {
+      recentUploads.delete(recentUploads.keys().next().value);
+    }
+  }
+
   const uploadFieldsMiddleware = upload.fields([
     { name: 'files', maxCount: 50 },
     { name: 'thumbs', maxCount: 50 },
+    { name: 'thumb', maxCount: 1 }, // v1.1.x 手机端的字段名
   ]);
 
   const handleUploadPipeline = [
@@ -928,22 +989,42 @@ function createLanDropServer({
     (req, res, next) => {
       const conv = db.getConversation(req.params.id);
       if (!conv) return res.status(404).json({ error: '对话不存在' });
+
+      const duplicate = lookupUpload(uploadDedupKey(req));
+      if (duplicate) {
+        // 继续读完并丢弃请求体再应答，避免客户端还在发送时连接被重置
+        req.on('error', () => {});
+        req.on('end', () => res.status(200).json({ messages: duplicate, duplicate: true }));
+        req.resume();
+        return undefined;
+      }
+
       req._uploadCommitted = false;
+      req._uploadStreams = new Set();
+      req._uploadPaths = [];
       req.on('aborted', () => {
-        if (!req._uploadCommitted) {
-          cleanupMulterFiles(req.files);
-        }
+        if (req._uploadCommitted) return;
+        for (const out of req._uploadStreams) out.destroy(new Error('客户端已断开'));
+        for (const p of req._uploadPaths) safeUnlinkAbs(p);
       });
-      next();
+      return next();
     },
     uploadFieldsMiddleware,
     (req, res, next) => {
       const uploadedFiles = Array.isArray(req.files?.files) ? req.files.files : [];
-      const uploadedThumbs = Array.isArray(req.files?.thumbs) ? req.files.thumbs : [];
+      const uploadedThumbs = [...(req.files?.thumbs || []), ...(req.files?.thumb || [])];
 
       if (uploadedFiles.length === 0) {
         cleanupMulterFiles(req.files);
         return res.status(400).json({ error: '未收到任何文件' });
+      }
+
+      // 两次重发同时在途时，先完成的那次生效，后到的直接丢弃
+      const dedupKey = uploadDedupKey(req);
+      const duplicate = lookupUpload(dedupKey);
+      if (duplicate) {
+        cleanupMulterFiles(req.files);
+        return res.status(200).json({ messages: duplicate, duplicate: true });
       }
 
       const caption = String(req.body?.caption || '').trim();
@@ -1045,6 +1126,7 @@ function createLanDropServer({
       try {
         createdMessages = db.createMessagesBatch(batchItems);
         req._uploadCommitted = true;
+        rememberUpload(dedupKey, createdMessages);
       } catch (err) {
         cleanupMulterFiles(req.files);
         return next(err);
@@ -1360,11 +1442,20 @@ function createLanDropServer({
       return res.status(400).json({
         error: err.code,
         message:
-          err.code === 'LIMIT_FILE_COUNT' || err.code === 'LIMIT_UNEXPECTED_FILE'
+          err.code === 'LIMIT_FILE_COUNT' ||
+          (err.code === 'LIMIT_UNEXPECTED_FILE' && ['files', 'thumbs'].includes(err.field))
             ? '单次最多上传 50 个文件'
-            : err.code === 'LIMIT_FILE_SIZE'
-              ? '单个文件超过 4GB 限制'
-              : `上传错误：${err.message}`,
+            : err.code === 'LIMIT_UNEXPECTED_FILE'
+              ? '手机端与电脑端版本不兼容，请把两边都更新到最新版本'
+              : err.code === 'LIMIT_FILE_SIZE'
+                ? '单个文件超过 4GB 限制'
+                : `上传错误：${err.message}`,
+      });
+    }
+    if (err && err.code === 'ENOSPC') {
+      return res.status(507).json({
+        error: 'DISK_FULL',
+        message: '电脑磁盘空间不足，无法保存文件',
       });
     }
     if (err && typeof err.status === 'number' && err.status >= 400 && err.status < 500) {

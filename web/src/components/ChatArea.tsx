@@ -1105,7 +1105,12 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
       }
     } catch (err: unknown) {
       justSentRef.current = false;
-      const e = err as { message?: string; aborted?: boolean } | null;
+      const e = err as { message?: string; aborted?: boolean; uploadedFiles?: File[] } | null;
+      // 已发送成功的移出待发列表，再点发送时只补发剩下的
+      if (e?.uploadedFiles?.length) {
+        const sent = new Set(e.uploadedFiles);
+        setStagedFiles((prev) => prev.filter((f) => !sent.has(f)));
+      }
       const isAbort = Boolean(e?.aborted || (e?.message && /取消|abort/i.test(e.message)));
       if (!isAbort) {
         notify(e?.message || '发送失败，内容已保留可重试');
@@ -1188,9 +1193,10 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
       await onUploadFiles(files, '');
     } catch (err: unknown) {
       justSentRef.current = false;
-      const eObj = err as { message?: string; aborted?: boolean } | null;
+      const eObj = err as { message?: string; aborted?: boolean; uploadedFiles?: File[] } | null;
       const isAbort = Boolean(eObj?.aborted || (eObj?.message && /取消|abort/i.test(eObj.message)));
-      setStagedFiles((prev) => [...prev, ...files]);
+      const sent = new Set(eObj?.uploadedFiles || []);
+      setStagedFiles((prev) => [...prev, ...files.filter((f) => !sent.has(f))]);
       if (!isAbort) {
         notify(eObj?.message || '拖拽上传失败，文件已暂存可重试');
       }

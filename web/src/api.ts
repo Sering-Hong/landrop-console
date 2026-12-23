@@ -37,11 +37,13 @@ export interface ProbeHostResult {
 }
 
 export interface UploadProgressInfo {
-  stage: 'preparing' | 'uploading';
+  stage: 'preparing' | 'uploading' | 'retrying';
   percent: number;
   loadedBytes: number;
   totalBytes: number;
   speedBytesPerSec: number;
+  fileIndex: number;
+  attempt: number;
 }
 
 export interface UploadHandle {
@@ -709,205 +711,265 @@ function createAbortError(): Error & { aborted: boolean } {
   return err;
 }
 
+// 手机 Wi-Fi 抖动、切换热点通常几秒到二十几秒恢复，重试总时长覆盖这个窗口
+const UPLOAD_RETRY_DELAYS_MS = [1500, 3000, 5000, 8000, 8000];
+const UPLOAD_STALL_TIMEOUT_MS = 60_000;
+const UPLOAD_SPEED_WINDOW_MS = 1000;
+const UPLOAD_PROGRESS_THROTTLE_MS = 100;
+
+/** 缩略图字段名：v1.2 起为 thumbs，v1.1 为 thumb；更早的电脑端不接收缩略图 */
+const THUMB_FIELDS = ['thumbs', 'thumb', null] as const;
+const _thumbFieldByServer = new Map<string, number>();
+
+/** 同一文件重发时沿用同一个 ID，电脑端据此识别“其实上次已收到”，避免重复 */
+const _uploadIds = new WeakMap<File, Map<string, string>>();
+
+function getUploadId(file: File, conversationId: string): string {
+  let byConv = _uploadIds.get(file);
+  if (!byConv) {
+    byConv = new Map();
+    _uploadIds.set(file, byConv);
+  }
+  let id = byConv.get(conversationId);
+  if (!id) {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    id = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    byConv.set(conversationId, id);
+  }
+  return id;
+}
+
+interface UploadFailure extends Error {
+  status: number;
+  code?: string;
+}
+
+function uploadFailure(message: string, status = 0, code?: string): UploadFailure {
+  return Object.assign(new Error(message), { status, code });
+}
+
+function isRetryableUploadFailure(status: number): boolean {
+  if (status === 507) return false; // 电脑磁盘已满，重试无意义
+  return status === 0 || status === 408 || status === 429 || status >= 500;
+}
+
+async function isFileReadable(file: File): Promise<boolean> {
+  if (file.size === 0) return true;
+  try {
+    await file.slice(0, 1).arrayBuffer();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function uploadFilesWithHandleImpl(
   conversationId: string,
   files: File[],
   caption: string,
   onProgress?: UploadProgressCallback
 ): UploadHandle {
-  let aborted = false;
-  let activeXhr: XMLHttpRequest | null = null;
-  let stallTimer: number | null = null;
+  const controller = new AbortController();
+  const { signal } = controller;
+  const totalBytes = files.reduce((sum, f) => sum + (f.size || 0), 0);
 
-  const clearStallTimer = () => {
-    if (stallTimer !== null) {
-      window.clearTimeout(stallTimer);
-      stallTimer = null;
-    }
+  const throwIfAborted = () => {
+    if (signal.aborted) throw createAbortError();
   };
 
-  const abort = () => {
-    aborted = true;
-    clearStallTimer();
-    if (activeXhr) {
-      try {
-        activeXhr.abort();
-      } catch {
-        // ignore
-      }
-      activeXhr = null;
-    }
+  const wait = (ms: number) =>
+    new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        window.clearTimeout(timer);
+        reject(createAbortError());
+      };
+      const timer = window.setTimeout(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+
+  let samples: Array<{ t: number; loaded: number }> = [];
+  let lastEmitAt = 0;
+
+  const emit = (
+    stage: UploadProgressInfo['stage'],
+    loadedBytes: number,
+    fileIndex: number,
+    attempt: number,
+    force = false
+  ) => {
+    if (!onProgress) return;
+    const now = Date.now();
+    samples.push({ t: now, loaded: loadedBytes });
+    while (samples.length > 2 && samples[1].t < now - UPLOAD_SPEED_WINDOW_MS) samples.shift();
+    if (!force && now - lastEmitAt < UPLOAD_PROGRESS_THROTTLE_MS) return;
+    lastEmitAt = now;
+    const oldest = samples[0];
+    const dtSec = Math.max((now - oldest.t) / 1000, 0.05);
+    const speedBytesPerSec =
+      stage === 'uploading' ? Math.max(0, (loadedBytes - oldest.loaded) / dtSec) : 0;
+    const percent = totalBytes > 0 ? Math.min(100, Math.round((loadedBytes / totalBytes) * 100)) : 0;
+    onProgress(percent, speedBytesPerSec, {
+      stage,
+      percent,
+      loadedBytes,
+      totalBytes,
+      speedBytesPerSec,
+      fileIndex,
+      attempt,
+    });
   };
 
-  const totalFileBytes = files.reduce((sum, f) => sum + (f.size || 0), 0);
-
-  const promise = new Promise<{ messages: Message[] }>((resolve, reject) => {
-    const startUpload = async () => {
-      if (aborted) {
-        reject(createAbortError());
-        return;
-      }
-
-      if (onProgress) {
-        onProgress(0, 0, {
-          stage: 'preparing',
-          percent: 0,
-          loadedBytes: 0,
-          totalBytes: totalFileBytes,
-          speedBytesPerSec: 0,
-        });
-      }
-
-      let thumbs: (Blob | null)[] = [];
-      let meta: Array<{ width: number; height: number; duration: number; hasThumb: boolean }> = [];
-      try {
-        const extracted = await extractMediaThumbnails(files);
-        thumbs = extracted.thumbs;
-        meta = extracted.meta;
-      } catch {
-        thumbs = new Array(files.length).fill(null);
-        meta = files.map(() => ({ width: 0, height: 0, duration: 0, hasThumb: false }));
-      }
-
-      if (aborted) {
-        reject(createAbortError());
-        return;
-      }
+  const sendOnce = (
+    file: File,
+    thumb: Blob | null,
+    meta: unknown,
+    onLoaded: (loaded: number) => void
+  ) =>
+    new Promise<{ messages: Message[] }>((resolve, reject) => {
+      const serverKey = getServerBaseUrl();
+      const thumbField = THUMB_FIELDS[_thumbFieldByServer.get(serverKey) ?? 0];
 
       const formData = new FormData();
-      for (let i = 0; i < files.length; i++) {
-        formData.append('files', files[i]);
+      formData.append('files', file, file.name || 'file');
+      if (thumb && thumbField) {
+        formData.append(thumbField, thumb, `thumb_0.${thumb.type === 'image/webp' ? 'webp' : 'jpg'}`);
       }
-      for (let i = 0; i < thumbs.length; i++) {
-        const thumb = thumbs[i];
-        if (thumb) {
-          const ext = thumb.type === 'image/webp' ? 'webp' : 'jpg';
-          formData.append('thumbs', thumb, `thumb_${i}.${ext}`);
-        }
-      }
-      formData.append('meta', JSON.stringify(meta));
-      if (caption.trim()) {
-        formData.append('caption', caption.trim());
-      }
+      formData.append('meta', JSON.stringify([meta]));
+      if (caption.trim()) formData.append('caption', caption.trim());
 
       const xhr = new XMLHttpRequest();
-      activeXhr = xhr;
-      xhr.open('POST', buildApiUrl(`/api/conversations/${conversationId}/messages/upload`));
-
+      // 每次尝试都重新取地址：重试期间手机可能已自动切换到电脑的新 IP
+      xhr.open(
+        'POST',
+        buildApiUrl(
+          `/api/conversations/${conversationId}/messages/upload?clientId=${getUploadId(file, conversationId)}`
+        )
+      );
       const token = getDeviceToken();
-      if (token) {
-        xhr.setRequestHeader('X-Device-Token', token);
-      }
+      if (token) xhr.setRequestHeader('X-Device-Token', token);
 
-      const STALL_TIMEOUT_MS = 60_000;
-      const SPEED_WINDOW_MS = 500;
-      const PROGRESS_THROTTLE_MS = 100;
-
-      const samples: Array<{ t: number; loaded: number }> = [{ t: Date.now(), loaded: 0 }];
-      let lastEmitAt = 0;
-
+      let stallTimer = 0;
+      let stalled = false;
       const armStallTimer = () => {
-        clearStallTimer();
+        window.clearTimeout(stallTimer);
         stallTimer = window.setTimeout(() => {
-          if (activeXhr === xhr) {
-            try {
-              xhr.abort();
-            } catch {
-              // ignore
-            }
-            activeXhr = null;
-            reject(new Error('上传长时间无响应，请检查 Wi-Fi 连接'));
-          }
-        }, STALL_TIMEOUT_MS);
+          stalled = true;
+          xhr.abort();
+        }, UPLOAD_STALL_TIMEOUT_MS);
       };
-
-      armStallTimer();
+      const onAbort = () => xhr.abort();
+      signal.addEventListener('abort', onAbort, { once: true });
+      xhr.onloadend = () => {
+        window.clearTimeout(stallTimer);
+        signal.removeEventListener('abort', onAbort);
+      };
 
       xhr.upload.onprogress = (e) => {
         armStallTimer();
-        if (!e.lengthComputable || !onProgress) return;
+        onLoaded(Math.min(e.loaded, file.size));
+      };
+      xhr.onload = () => {
+        const issuedToken = xhr.getResponseHeader('X-Issued-Device-Token');
+        if (issuedToken) setDeviceToken(issuedToken);
 
-        const now = Date.now();
-        samples.push({ t: now, loaded: e.loaded });
-        const cutoff = now - SPEED_WINDOW_MS;
-        while (samples.length > 2 && samples[1].t < cutoff) {
-          samples.shift();
+        let body: { messages?: Message[]; message?: string; error?: string } | null = null;
+        try {
+          body = JSON.parse(xhr.responseText);
+        } catch {
+          // 非 JSON 响应，按状态码处理
         }
-
-        const isFinal = e.loaded >= e.total;
-        if (!isFinal && now - lastEmitAt < PROGRESS_THROTTLE_MS) {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          if (Array.isArray(body?.messages)) resolve({ messages: body.messages });
+          else reject(uploadFailure('解析服务器响应失败'));
           return;
         }
-        lastEmitAt = now;
-
-        const oldest = samples[0];
-        const dtSec = Math.max((now - oldest.t) / 1000, 0.05);
-        const speedBytesPerSec = Math.max(0, (e.loaded - oldest.loaded) / dtSec);
-        const percent = e.total > 0 ? Math.min(100, Math.round((e.loaded / e.total) * 100)) : 0;
-
-        onProgress(percent, speedBytesPerSec, {
-          stage: 'uploading',
-          percent,
-          loadedBytes: e.loaded,
-          totalBytes: e.total,
-          speedBytesPerSec,
-        });
+        reject(
+          uploadFailure(
+            body?.message || body?.error || `上传失败 (${xhr.status})`,
+            xhr.status,
+            body?.error
+          )
+        );
       };
+      xhr.onerror = () => reject(uploadFailure('网络异常，上传中断，请确认手机和电脑在同一 Wi-Fi'));
+      xhr.onabort = () =>
+        reject(stalled ? uploadFailure('上传长时间无响应，请检查 Wi-Fi 连接') : createAbortError());
 
-      xhr.onload = () => {
-        clearStallTimer();
-        activeXhr = null;
-
-        try {
-          const issuedToken = xhr.getResponseHeader('X-Issued-Device-Token');
-          if (issuedToken) {
-            setDeviceToken(issuedToken);
-          }
-        } catch {
-          // ignore
-        }
-
-        if (xhr.status >= 200 && xhr.status < 300) {
-          try {
-            resolve(JSON.parse(xhr.responseText));
-          } catch {
-            reject(new Error('解析服务器响应失败'));
-          }
-        } else {
-          let errMsg = `上传失败 (${xhr.status})`;
-          try {
-            const parsed = JSON.parse(xhr.responseText);
-            errMsg = parsed.message || parsed.error || errMsg;
-          } catch {
-            // ignore
-          }
-          const err = new Error(errMsg) as Error & { status?: number };
-          err.status = xhr.status;
-          reject(err);
-        }
-      };
-
-      xhr.onabort = () => {
-        clearStallTimer();
-        activeXhr = null;
-        if (aborted) {
-          reject(createAbortError());
-        }
-      };
-
-      xhr.onerror = () => {
-        clearStallTimer();
-        activeXhr = null;
-        reject(new Error('网络异常，上传中断'));
-      };
-
+      armStallTimer();
       xhr.send(formData);
-    };
+    });
 
-    void startUpload();
-  });
+  const sendFile = async (file: File, fileIndex: number, doneBytes: number) => {
+    emit('preparing', doneBytes, fileIndex, 0, true);
+    let thumb: Blob | null = null;
+    let meta: unknown = { width: 0, height: 0, duration: 0, hasThumb: false };
+    try {
+      const extracted = await extractMediaThumbnails([file]);
+      thumb = extracted.thumbs[0] ?? null;
+      meta = extracted.meta[0] ?? meta;
+    } catch {
+      // 缩略图生成失败不影响发送原文件
+    }
 
-  return { promise, abort };
+    for (let attempt = 0; ; ) {
+      throwIfAborted();
+      samples = [];
+      emit('uploading', doneBytes, fileIndex, attempt, true);
+      try {
+        return await sendOnce(file, thumb, meta, (loaded) =>
+          emit('uploading', doneBytes + loaded, fileIndex, attempt)
+        );
+      } catch (err) {
+        throwIfAborted();
+        const failure = err as UploadFailure;
+
+        // 旧版电脑端不认识缩略图字段时会整单拒绝：换成它认识的字段重发，并记住结果
+        const serverKey = getServerBaseUrl();
+        const fieldIdx = _thumbFieldByServer.get(serverKey) ?? 0;
+        if (failure.code === 'LIMIT_UNEXPECTED_FILE' && thumb && THUMB_FIELDS[fieldIdx]) {
+          _thumbFieldByServer.set(serverKey, fieldIdx + 1);
+          continue;
+        }
+
+        if (!isRetryableUploadFailure(failure.status) || attempt >= UPLOAD_RETRY_DELAYS_MS.length) {
+          throw failure;
+        }
+        // 相册授权过期等导致文件读不出来时，浏览器同样只报“网络错误”，重试没有意义
+        if (!(await isFileReadable(file))) {
+          throw uploadFailure(`「${file.name}」已无法读取，请重新选择该文件`, 400);
+        }
+        throwIfAborted();
+        emit('retrying', doneBytes, fileIndex, attempt + 1, true);
+        await wait(UPLOAD_RETRY_DELAYS_MS[attempt]);
+        attempt += 1;
+      }
+    }
+  };
+
+  // 每个文件单独一个请求：中途断线只需重发当前这一个，已发完的不受影响
+  const run = async () => {
+    const messages: Message[] = [];
+    const uploadedFiles: File[] = [];
+    let doneBytes = 0;
+    try {
+      for (let i = 0; i < files.length; i++) {
+        throwIfAborted();
+        const res = await sendFile(files[i], i, doneBytes);
+        messages.push(...res.messages);
+        uploadedFiles.push(files[i]);
+        _uploadIds.get(files[i])?.delete(conversationId);
+        doneBytes += files[i].size || 0;
+      }
+      return { messages };
+    } catch (err) {
+      throw Object.assign(err as Error, { uploadedFiles, uploadedMessages: messages });
+    }
+  };
+
+  return { promise: run(), abort: () => controller.abort() };
 }
 
 export const api = {

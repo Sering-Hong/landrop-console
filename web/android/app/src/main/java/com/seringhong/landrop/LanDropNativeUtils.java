@@ -25,6 +25,16 @@ public final class LanDropNativeUtils {
 
     private LanDropNativeUtils() {}
 
+    /** Backoff before the n-th (1-based) reconnect: 1s, 2s, 4s, 8s, 8s... about 23s for five tries. */
+    public static long retryDelayMs(int attempt) {
+        int shift = Math.min(Math.max(attempt, 1) - 1, 3);
+        return 1000L << shift;
+    }
+
+    public static boolean isRetryableHttpStatus(int status) {
+        return status == 408 || status == 429 || status >= 500;
+    }
+
     /**
      * Sanitizes an untrusted filename for safe storage across SAF, MediaStore, and FAT/exFAT.
      * Strips path separators, ASCII control characters, leading dots, and trailing dots/spaces,

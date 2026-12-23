@@ -15,6 +15,18 @@ import org.junit.Test;
 public class LanDropNativeUtilsTest {
 
     @Test
+    public void retryPolicy_backsOffAndSkipsPermanentErrors() {
+        assertEquals(1000L, LanDropNativeUtils.retryDelayMs(1));
+        assertEquals(4000L, LanDropNativeUtils.retryDelayMs(3));
+        assertEquals(8000L, LanDropNativeUtils.retryDelayMs(4));
+        assertEquals(8000L, LanDropNativeUtils.retryDelayMs(50));
+        assertTrue(LanDropNativeUtils.isRetryableHttpStatus(503));
+        assertTrue(LanDropNativeUtils.isRetryableHttpStatus(429));
+        assertFalse(LanDropNativeUtils.isRetryableHttpStatus(401));
+        assertFalse(LanDropNativeUtils.isRetryableHttpStatus(404));
+    }
+
+    @Test
     public void sanitizeFileName_handlesNormalAndUnsafeInputs() {
         assertEquals("report.pdf", LanDropNativeUtils.sanitizeFileName("report.pdf"));
         assertEquals("中文测试 (1).png", LanDropNativeUtils.sanitizeFileName("中文测试 (1).png"));

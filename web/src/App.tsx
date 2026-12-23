@@ -33,6 +33,7 @@ import {
   onAppResumed,
   onBackButton,
   onNetworkChanged,
+  setTransferActive,
   syncSystemBars,
 } from './nativeBridge';
 import type {
@@ -560,7 +561,7 @@ export function App() {
           try {
             ws?.close();
           } catch (_) {}
-        }, 6000);
+        }, 15000); // 大文件传输占满 Wi-Fi 时应答会变慢，太短会误判断线
       } catch {
         try {
           ws.close();
@@ -1197,10 +1198,12 @@ export function App() {
         caption,
         (percent, speedBytesPerSec, detail) => {
           if (activeUploadIdRef.current !== taskId) return;
+          const name = files[detail?.fileIndex ?? 0]?.name;
           setUploadTask({
             id: taskId,
             fileCount: files.length,
-            currentFileName: files[0]?.name,
+            currentFileName:
+              detail?.stage === 'retrying' ? `网络中断，正在第 ${detail.attempt} 次重试：${name}` : name,
             loadedBytes: detail?.loadedBytes ?? 0,
             totalBytes: detail?.totalBytes || totalBytes,
             percent,
@@ -1211,28 +1214,28 @@ export function App() {
       );
 
       uploadAbortRef.current = handle.abort;
+      const appendSent = (sent?: Message[]) => {
+        if (!sent?.length || activeConvIdRef.current !== convId) return;
+        setMessages((prev) => {
+          const seen = new Set(prev.map((m) => m.id));
+          const added = sent.filter((m) => m.conversation_id === convId && !seen.has(m.id));
+          return added.length > 0 ? [...prev, ...added] : prev;
+        });
+      };
+      void setTransferActive(true);
       try {
         const res = await handle.promise;
-        if (
-          Array.isArray(res?.messages) &&
-          res.messages.length > 0 &&
-          activeConvIdRef.current === convId
-        ) {
-          setMessages((prev) => {
-            const seen = new Set(prev.map((m) => m.id));
-            const added = res.messages.filter(
-              (m) => m.conversation_id === convId && !seen.has(m.id)
-            );
-            return added.length > 0 ? [...prev, ...added] : prev;
-          });
-        }
+        appendSent(res.messages);
         showToast(`成功发送 ${files.length} 个文件`);
       } catch (err: any) {
-        if (err?.aborted || /取消|abort/i.test(err?.message || '')) {
-          throw err;
+        appendSent(err?.uploadedMessages);
+        const sentCount = err?.uploadedFiles?.length || 0;
+        if (sentCount > 0 && !err?.aborted) {
+          err.message = `已发送 ${sentCount}/${files.length} 个，其余失败：${err.message}`;
         }
         throw err;
       } finally {
+        void setTransferActive(false);
         if (activeUploadIdRef.current === taskId) {
           activeUploadIdRef.current = null;
           uploadAbortRef.current = null;
